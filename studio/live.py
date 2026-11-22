@@ -5,6 +5,7 @@ import re
 import socket
 import ssl
 import subprocess
+import sys
 import threading
 import time
 from pathlib import Path
@@ -24,7 +25,37 @@ CHECK_EVERY = 180     # look at the stream every 3 minutes...
 QUIET_MAX = 600       # ...but only ask the AI when something happened, or at most every 10 minutes when calm
 WINDOW = 240          # seconds of transcript shown to the AI per check
 CHAT_KEEP = 600       # seconds of chat names kept: only the last few minutes are ever read
+YT_CHAT_MAX = 50_000_000   # the YouTube chat file is started afresh past this size (about an hour of a busy chat)
 SR = 16000
+
+# The kinds of YouTube chat lines that are a person reacting: a message, a paid message or sticker, a new member.
+_YT_KINDS = ("liveChatTextMessageRenderer", "liveChatPaidMessageRenderer", "liveChatPaidStickerRenderer",
+             "liveChatMembershipItemRenderer")
+
+
+def yt_chat_lines(line: bytes):
+    """One line of the chat file yt-dlp writes for a YouTube live stream -> [(when it was sent, who sent it)].
+
+    Each line is one JSON object holding one or more chat actions. Anything that is not a person writing (pinned
+    messages, polls, system notes) is left out. Broken or half-written lines give an empty list."""
+    try:
+        d = json.loads(line)
+    except (ValueError, TypeError):
+        return []
+    out = []
+    acts = ((d or {}).get("replayChatItemAction") or {}).get("actions") or []
+    for a in acts if isinstance(acts, list) else []:
+        item = ((a or {}).get("addChatItemAction") or {}).get("item") or {}
+        r = next((item[k] for k in _YT_KINDS if isinstance(item.get(k), dict)), None)
+        if not r:
+            continue
+        try:
+            sent = int(r.get("timestampUsec")) / 1e6
+        except (TypeError, ValueError):
+            sent = None
+        who = r.get("authorExternalChannelId") or ((r.get("authorName") or {}).get("simpleText")) or ""
+        out.append((sent, str(who).lower()[:64]))
+    return out
 
 
 class NotLive(Exception):
@@ -87,7 +118,8 @@ def resolve(url: str) -> dict:
     if not urls:
         raise NotLive("Could not open the live stream.")
     return {"urls": urls, "title": title,
-            "uploader": info.get("uploader") or info.get("channel") or ""}
+            "uploader": info.get("uploader") or info.get("channel") or "",
+            "video_id": info.get("id") if media.is_youtube(url) else None}   # YouTube: whose live chat to read
 
 
 def active():
@@ -142,6 +174,9 @@ class Session:
         self.chat_kept = 0                   # the second this was last pruned at
         self.chat_total = 0
         self.chat_on = False
+        self.chat_lag = 0             # YouTube chat comes in batches: seconds before the newest seconds are complete
+        self.chat_proc = None         # the yt-dlp process reading YouTube chat
+        self.yt_video = None          # the YouTube live video being recorded, once it is known
         self.last_check = 0.0
         self.words_at_check = 0
         self.checks = 0
@@ -227,6 +262,8 @@ class Session:
         m = re.match(r"^https?://(?:www\.)?twitch\.tv/([A-Za-z0-9_]+)", self.job["source"]["url"])
         if m:
             threading.Thread(target=ctx.bind(self._chat), args=(m.group(1).lower(),), daemon=True).start()
+        elif media.is_youtube(self.job["source"]["url"]):
+            threading.Thread(target=ctx.bind(self._yt_chat), daemon=True).start()
 
     def stop(self, note="Stopped by you"):
         """Instant for the user: the card and the creator show as stopped straight away. Clips already being made
@@ -240,6 +277,9 @@ class Session:
         jobs.save(self.job)
         if proc and proc.poll() is None:
             proc.terminate()
+        chat = self.chat_proc
+        if chat and chat.poll() is None:
+            chat.terminate()
 
     def _ingest(self):
         """Record the stream. However this ends, even when ffmpeg cannot start at all, the session is marked as
@@ -269,6 +309,8 @@ class Session:
                 break
             if not self.job.get("uploader"):
                 self.job.update(title=info["title"], uploader=info["uploader"])
+            if info.get("video_id"):
+                self.yt_video = info["video_id"]
             self.part += 1
             with self.lock:
                 self.seg_clock = max(self.seg_clock, self.samples / SR)
@@ -413,6 +455,95 @@ class Session:
             self.chat_on = False
             self.stop_flag.wait(5)
 
+    # ---------------------------------------------------------------- chat (YouTube)
+    def _yt_chat(self):
+        """Read a YouTube stream's live chat. yt-dlp does the talking to YouTube and keeps adding new messages to a
+        file as they come in (every few seconds, in batches); this reads that file as it grows.
+
+        Each message is put on the stream's clock by the time it was sent, not by when its batch arrived, so a
+        batch does not look like a sudden burst. Messages from before reading started (the recent history YouTube
+        sends on joining) are left out, for the same reason."""
+        folder = self.dir / "chat"
+        while not self.stop_flag.is_set() and not self.ended:
+            if not self.yt_video:                    # the recorder has not found the stream yet
+                self.stop_flag.wait(3)
+                continue
+            folder.mkdir(exist_ok=True)
+            for f in folder.glob("*"):
+                f.unlink(missing_ok=True)
+            cmd = [sys.executable, "-m", "yt_dlp", "--quiet", "--no-warnings", "--skip-download", "--write-subs",
+                   "--sub-langs", "live_chat", "-o", "c.%(ext)s"]
+            cookies = media.cookie_opts().get("cookiefile")
+            if cookies:
+                cmd += ["--cookies", cookies]
+            cmd.append(f"https://www.youtube.com/watch?v={self.yt_video}")
+            since = time.time() - 2
+            try:
+                proc = subprocess.Popen(cmd, cwd=folder, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                                        creationflags=media.NO_WINDOW)
+            except OSError:
+                self.stop_flag.wait(30)
+                continue
+            self.chat_proc = proc
+            pos, rest = 0, b""
+            try:
+                while not self.stop_flag.is_set() and not self.ended:
+                    self.stop_flag.wait(1)
+                    f = folder / "c.live_chat.json.part"
+                    if not f.exists():
+                        f = folder / "c.live_chat.json"      # the name it gets once the stream has ended
+                    if f.exists():
+                        size = f.stat().st_size
+                        if size < pos:                       # started again from the top
+                            pos, rest = 0, b""
+                        if size > pos:
+                            with open(f, "rb") as fh:
+                                fh.seek(pos)
+                                data = fh.read(size - pos)
+                            pos += len(data)
+                            *lines, rest = (rest + data).split(b"\n")
+                            self._yt_take([m for line in lines for m in yt_chat_lines(line)], since)
+                            self.chat_on = True
+                    if proc.poll() is not None or pos > YT_CHAT_MAX:
+                        break
+            finally:
+                if proc.poll() is None:
+                    proc.terminate()
+                    try:
+                        proc.wait(5)
+                    except subprocess.TimeoutExpired:
+                        proc.kill()
+                self.chat_proc = None
+            self.chat_on = False
+            self.stop_flag.wait(5)
+        for f in folder.glob("*") if folder.exists() else []:
+            f.unlink(missing_ok=True)
+
+    def _yt_take(self, msgs, since):
+        """Count a batch of YouTube chat messages [(sent, who)] into the per-second chat counts."""
+        now = time.time()
+        behind = 0.0                                   # how late the oldest new message in this batch arrived
+        with self.lock:
+            here = self.samples / SR                   # the stream second being recorded right now
+            for sent, who in msgs:
+                if sent is None:
+                    sent = now
+                if sent < since:
+                    continue                           # history from before reading started
+                late = max(0.0, now - sent)
+                behind = max(behind, late)
+                second = round(here - late)
+                if second < 0:
+                    continue
+                self.chat[second] += 1
+                self.chat_total += 1
+                if who:
+                    self.chat_users.setdefault(second, set()).add(who)
+                    self.chat_kept = _trim_names(self.chat_users, second, self.chat_kept)
+            if msgs:
+                # how far behind the batches run; the spike watcher waits this long before trusting the newest seconds
+                self.chat_lag = int(min(30, max(behind + 2, self.chat_lag * 0.8)))
+
     def _chat_spike(self, s, e):
         """True if chat was at least 3x busier than usual during (and just after) these seconds.
 
@@ -480,28 +611,37 @@ class Session:
                 return
             db = np.array(self.db[max(0, n - 190):], dtype=np.float32)
             people = self.chat_people()
+            # YouTube chat arrives some seconds late: look at chat as it was that long ago, when it is complete
+            lag = self.chat_lag
+            c_end = max(0, n - lag)
             if people:
-                chat = [len(people.get(t, ())) for t in range(max(0, n - 190), n)]
+                chat = [len(people.get(t, ())) for t in range(max(0, c_end - 190), c_end)]
             else:
-                chat = [self.chat.get(t, 0) for t in range(max(0, n - 190), n)] if (self.chat_on or self.chat_total) else None
+                chat = [self.chat.get(t, 0) for t in range(max(0, c_end - 190), c_end)] if (self.chat_on or self.chat_total) else None
+            if chat is not None and len(chat) < 60:
+                chat = None                          # not enough chat yet to know what "usual" is
         amp = 10 ** (db / 20)                       # loudness as plain level, so a percentage means something
         base, cur = float(amp[:-10].mean()), float(amp[-5:].mean())
         loud_jump = cur / max(base, 1e-6) - 1
         pct = self.JUMP
         why = []
+        at = None                                    # the stream second the jump points at
         if loud_jump >= pct:
             why.append(f"loudness +{round(loud_jump * 100)}%")
+            at = n - 3
         chat_base = chat_now = None
         if chat is not None:
             chat_base = sum(chat[:-10]) / max(1, len(chat) - 10)
             chat_now = sum(chat[-8:]) / 8          # chat is bursty, so look at a slightly longer stretch
             if chat_now >= max(1.5, chat_base * (1 + pct)):
                 why.append(f"chat +{round((chat_now / max(chat_base, 0.01) - 1) * 100)}%")
+                if at is None:
+                    at = c_end - 3                   # people react just after the moment, so look a bit before it
         self.base = {"loud_db": round(20 * np.log10(max(base, 1e-6)), 1), "loud_now": round(loud_jump * 100),
                      "chat": round(chat_base, 2) if chat_base is not None else None,
                      "chat_now": round(chat_now, 2) if chat_now is not None else None, "pct": round(pct * 100)}
         if why and not self.spike and n - self.last_spike >= self.AUTO_GAP:
-            self.spike = {"t": float(n - 3), "why": ", ".join(why)}
+            self.spike = {"t": float(at if at is not None else n - 3), "why": ", ".join(why)}
             self.last_spike = n
             self.spikes += 1
 

@@ -1529,7 +1529,8 @@ function drawAtt() {
       ${A.busy ? "" : `<button type="button" class="rm" data-rm="link" data-id="${l.id}" aria-label="Remove link">${ic("x")}</button>`}</div>`;
     const i = l.info;
     return rowHtml(A, {id: l.id, kind: "link", thumb: i.thumb ? `<img src="${i.thumb}" alt="">` : "", len: i.duration && !i.is_live ? fmtLen(i.duration) : "",
-      title: i.title, sub: esc(i.uploader || "Video link"),
+      title: i.title,
+      sub: esc(i.uploader || "Video link") + (i.is_live ? " · recorded and clipped as it streams, when chat or sound jumps" : ""),
       side: l.sending ? `<span class="ok up">Sending</span>` : i.is_live ? `<span class="ok live"><i></i>Live now</span>` : `<span class="ok">${ic("check")}Ready</span>`});
   }).join("");
   h += A.files.map(f => rowHtml(A, {id: f.id, kind: "file", thumb: `<video src="${f.src}#t=1" muted preload="metadata" playsinline></video>`,
@@ -1550,7 +1551,9 @@ function drawAtt() {
   const b = $("#goBtn");
   if (b) { b.disabled = A.busy;
     const k = A.files.length + A.links.filter(l => l.state === "ok").length;
-    b.innerHTML = A.busy ? `${ic("up")}Sending…` : A.queued ? `${ic("clock")}Finding video…` : `${ic("scissors")}Make clips${k > 1 ? ` (${k})` : ""}`; }
+    const onlyLive = k > 0 && !A.files.length && A.links.filter(l => l.state === "ok").every(l => l.info?.is_live);
+    b.innerHTML = A.busy ? `${ic("up")}Sending…` : A.queued ? `${ic("clock")}Finding video…`
+      : onlyLive ? `<span class="rdot"></span>Record and clip live${k > 1 ? ` (${k})` : ""}` : `${ic("scissors")}Make clips${k > 1 ? ` (${k})` : ""}`; }
 }
 
 async function lookUp(u) {
@@ -1689,11 +1692,17 @@ async function makeClips() {
   if (sp && sp.state === "missing" && A.langOk !== lang) return langNote(A, lang);
   $("#langnote")?.remove();
   A.busy = true; drawAtt();
-  let started = 0, failed = 0;
+  let started = 0, failed = 0, live = 0, liveAt = null;
   const who = targetCreator(), opts = jobOptions();
   for (const l of A.links.filter(x => x.state === "ok")) {
     l.sending = true; drawAtt();
-    try { await send("/api/jobs", {url: l.url, options: opts, creator: who}); l.state = "done"; started++; }
+    try {
+      if (l.info?.is_live) {      // a stream that is live now: record it and clip as it goes
+        const j = await send("/api/live/start", {url: l.url, creator: who});
+        live++; liveAt = j.creator || liveAt;
+      } else await send("/api/jobs", {url: l.url, options: opts, creator: who});
+      l.state = "done"; started++;
+    }
     catch (e) { l.state = "bad"; l.msg = e.message; failed++; }
     l.sending = false; drawAtt();
   }
@@ -1706,8 +1715,13 @@ async function makeClips() {
   A.links = A.links.filter(l => l.state !== "done");
   A.files = A.files.filter(f => { if (f.state === "done") { URL.revokeObjectURL(f.src); return false; } return true; });
   A.busy = false; drawAtt();
-  if (started) {
-    toast(`${started === 1 ? "Your video is" : started + " videos are"} being clipped now.`, "ok");
+  if (live && live === started) {
+    toast(live === 1 ? "Recording the live stream. Clips appear here as chat and sound jump, until the stream ends or you press Stop."
+                     : `Recording ${live} live streams. Clips appear as they happen.`, "ok");
+    await tick();                 // the new creator (if one was made) is known before opening it
+    if (!failed && S.view === "overview" && liveAt) go("c:" + liveAt); else tick();
+  } else if (started) {
+    toast(`${started === 1 ? "Your video is" : started + " videos are"} being clipped now.` + (live ? ` ${live} live ${live === 1 ? "stream is" : "streams are"} being recorded.` : ""), "ok");
     if (!failed && S.view === "overview") go(who ? "c:" + who : "library"); else tick();
   } else if (failed) toast("Nothing was started. The reason is shown on the video.", "bad");
 }

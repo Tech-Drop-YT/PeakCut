@@ -1323,6 +1323,55 @@ def go_live(cid: str, body: dict = Body(default={})):
         raise HTTPException(400, str(e))
 
 
+@app.post("/api/live/start")
+def live_from_link(body: dict = Body(...)):
+    """A live stream's link pasted on Home: record it and clip it as it goes, like Start recording on a creator.
+
+    The recording belongs to the creator chosen in the box if there is one, else to the creator who already has this
+    channel, else to a new creator named after the channel (so its clips, settings and log have a home)."""
+    _need_verified()
+    _throttle("golive:" + ctx.uid(), 10, 600)
+    url = str(body.get("url", "")).strip()[:500]
+    if not media.site_allowed(url):
+        raise HTTPException(400, "Paste a full link to a YouTube, Twitch or Kick live stream.")
+    try:
+        media.check_youtube(url)
+    except media.YouTubeBlocked as e:
+        raise HTTPException(503, str(e))
+    try:
+        meta = media.info(url)
+    except Exception as e:  # noqa: BLE001
+        raise HTTPException(400, "Couldn't open that link: " + str(e)[-150:])
+    if not meta.get("is_live"):
+        raise HTTPException(400, "That video isn't live right now. Press Make clips to clip it as a normal video.")
+    cid = str(body.get("creator") or "")
+    c = creators.get(cid) if cid else None
+    if cid and not c:
+        raise HTTPException(404, "No such creator")
+    home = live.normalize(meta.get("channel_url") or "") if meta.get("channel_url") else ""
+    if not c and home:
+        same = home.rstrip("/").lower()
+        c = next((x for x in creators.all_creators()
+                  if any(live.normalize(u).rstrip("/").lower() == same for u in x.get("channels", {}).values())), None)
+    if not c:
+        if len(creators.all_creators()) >= config.MAX_CREATORS:
+            raise HTTPException(400, f"This server allows {config.MAX_CREATORS} creators per account. "
+                                     "Choose one of your creators in the box first.")
+        name = (meta.get("uploader") or "Live stream")[:60]
+        chan = home.removesuffix("/live") if home else ""
+        try:
+            c = creators.create({"name": name, "channel": chan} if chan and media.site_allowed(chan) else {"name": name})
+        except ValueError as e:
+            raise HTTPException(400, str(e))
+        if c.get("channels"):
+            profiles.refresh(c["id"], force=True)
+    try:
+        job = live.start_session(c, url)
+    except ValueError as e:
+        raise HTTPException(400, str(e))
+    return {**jobs.public(job), "creator": c["id"]}
+
+
 @app.post("/api/live/{jid}/stop")
 def stop_live(jid: str):
     s = live.mine(jid)
