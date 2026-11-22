@@ -1365,8 +1365,20 @@ def live_from_link(body: dict = Body(...)):
             raise HTTPException(400, str(e))
         if c.get("channels"):
             profiles.refresh(c["id"], force=True)
+    # the clip lengths chosen under Options on Home, for this recording only (the creator's Setup is left as it is)
+    lens = {}
+    for k in ("min_len", "max_len"):
+        if body.get(k) not in (None, ""):
+            try:
+                lens[k] = int(float(body[k]))
+            except (TypeError, ValueError):
+                raise HTTPException(400, "Clip lengths must be numbers of seconds.")
+    lo, hi = lens.get("min_len", c["min_len"]), lens.get("max_len", c["max_len"])
+    if lens and not (5 <= lo <= 120 and 10 <= hi <= 180 and lo < hi):
+        raise HTTPException(400, "Clip lengths must be 5 to 120 seconds (shortest) and 10 to 180 seconds (longest), "
+                                 "with the shortest less than the longest.")
     try:
-        job = live.start_session(c, url)
+        job = live.start_session({**c, **lens}, url)
     except ValueError as e:
         raise HTTPException(400, str(e))
     return {**jobs.public(job), "creator": c["id"]}

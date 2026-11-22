@@ -1369,7 +1369,7 @@ function setTab(t) {
 /* ============================================================ add bar */
 function drawAdd(variant) {
   const c = creator();
-  $("#add").innerHTML = `<form class="composer ${variant === "hero" ? "big" : "compact"}" id="addform">
+  $("#add").innerHTML = `<form class="composer ${variant === "hero" ? "big" : "compact"}" id="addform" novalidate>
     <div class="composer-input">${ic("link")}<input id="url" placeholder="Paste a YouTube, Twitch or Kick video link" autocomplete="off" aria-label="Video link"></div>
     <div class="att" id="att"><div><div class="att-in" id="attIn"></div></div></div>
     <div class="composer-bar">
@@ -1383,8 +1383,8 @@ function drawAdd(variant) {
       ${langSeg(c?.lang || "en")}
       <div class="ob wide"><div class="ot">Clips</div><div class="nsteps">
         ${stepper("o_max", "How many", c?.max_clips ?? 6, 1, 20, 1, "")}
-        ${stepper("o_min", "Shortest", c?.min_len ?? 15, 5, 120, 5, "s")}
-        ${stepper("o_maxlen", "Longest", c?.max_len ?? 60, 10, 180, 5, "s")}
+        ${stepper("o_min", "Shortest clip, seconds", c?.min_len ?? 15, 5, 120, 5, "s")}
+        ${stepper("o_maxlen", "Longest clip, seconds", c?.max_len ?? 60, 10, 180, 5, "s")}
       </div></div>
       <div class="ob wide"><label class="f"><span class="ot" style="margin:0">Big text on every clip <span style="font-weight:400">(optional)</span></span>
         <input id="o_hook" maxlength="60" autocomplete="off" value="${esc(c?.hook_text || "")}" placeholder="Left empty, the AI writes a different one for each clip" aria-label="Big text on every clip"></label></div>
@@ -1462,6 +1462,9 @@ document.addEventListener("click", e => {
   if (st) { const i = $("#" + st.dataset.step), s = Number(i.step) || 1, d = Number(st.dataset.d);
     const v = Math.min(Number(i.max), Math.max(Number(i.min), (Number(i.value) || 0) + d * s)); i.value = v; }
 });
+// A scroll wheel or trackpad over a number box that still has focus changes its value in most browsers, so scrolling
+// the page after typing 60 could quietly turn it into 5. Let go of the box instead: the page scrolls, the number stays.
+document.addEventListener("wheel", e => { if (e.target.matches?.('input[type="number"]') && e.target === document.activeElement) e.target.blur(); }, {passive: true});
 document.addEventListener("keydown", e => {
   const p = e.target.closest?.(".pick"); if (!p) return;
   if (e.key === "Escape" && p.classList.contains("open")) { closePicks(); p.querySelector(".pick-btn").focus(); e.preventDefault(); return; }
@@ -1472,6 +1475,20 @@ document.addEventListener("keydown", e => {
   os[(i + (e.key === "ArrowDown" ? 1 : -1) + os.length) % os.length].focus();
 });
 const targetCreator = () => creatorId() || $("#o_creator")?.value || "";
+/* The clip numbers as typed, checked before anything is sent. The server keeps every number inside its allowed range,
+   but quietly: 1.5 typed as "a minute and a half" became 10 seconds and nobody was told. Say what is wrong instead. */
+function optionsProblem(o) {
+  const c = creator(), min = o.min_len ?? c?.min_len ?? 15, max = o.max_len ?? c?.max_len ?? 60;
+  if (o.max_clips != null && !(o.max_clips >= 1 && o.max_clips <= 20)) return ["#o_max", "How many clips must be between 1 and 20."];
+  if (!(min >= 5 && min <= 120)) return ["#o_min", `Shortest clip must be between 5 and 120 seconds${min > 0 && min < 5 ? ` (you entered ${min}: lengths are in seconds, so a minute is 60)` : ""}.`];
+  if (!(max >= 10 && max <= 180)) return ["#o_maxlen", `Longest clip must be between 10 and 180 seconds${max > 0 && max < 10 ? ` (you entered ${max}: lengths are in seconds, so a minute and a half is 90)` : ""}.`];
+  if (min >= max) return ["#o_maxlen", `Longest clip (${max} s) must be longer than the shortest (${min} s).`];
+  return null;
+}
+function lenText(o) {
+  const c = creator(), min = o.min_len ?? c?.min_len ?? 15, max = o.max_len ?? c?.max_len ?? 60;
+  return `${min}–${max} s each`;
+}
 function jobOptions() {
   const n = id => { const v = $(id).value; return v === "" ? null : Number(v); };
   const o = {max_clips:n("#o_max"), min_len:n("#o_min"), max_len:n("#o_maxlen"), captions:$("#o_captions").checked, style:$("#o_style").value, layout:$("#o_layout").value, quality:n("#o_quality"),
@@ -1688,6 +1705,13 @@ async function makeClips() {
     $("#url")?.focus();
     return;
   }
+  const bad = optionsProblem(jobOptions());
+  if (bad) {
+    const t = $('[data-act="toggleopts"]');
+    if (t && t.getAttribute("aria-expanded") !== "true") t.click();
+    const f = $(bad[0]); if (f) { f.focus(); f.select?.(); }
+    return toast(bad[1], "bad");
+  }
   const lang = $("#o_lang")?.value || "en", sp = speechLangs()[lang];
   if (sp && sp.state === "missing" && A.langOk !== lang) return langNote(A, lang);
   $("#langnote")?.remove();
@@ -1698,7 +1722,7 @@ async function makeClips() {
     l.sending = true; drawAtt();
     try {
       if (l.info?.is_live) {      // a stream that is live now: record it and clip as it goes
-        const j = await send("/api/live/start", {url: l.url, creator: who});
+        const j = await send("/api/live/start", {url: l.url, creator: who, min_len: opts.min_len, max_len: opts.max_len});
         live++; liveAt = j.creator || liveAt;
       } else await send("/api/jobs", {url: l.url, options: opts, creator: who});
       l.state = "done"; started++;
@@ -1716,12 +1740,12 @@ async function makeClips() {
   A.files = A.files.filter(f => { if (f.state === "done") { URL.revokeObjectURL(f.src); return false; } return true; });
   A.busy = false; drawAtt();
   if (live && live === started) {
-    toast(live === 1 ? "Recording the live stream. Clips appear here as chat and sound jump, until the stream ends or you press Stop."
+    toast(live === 1 ? `Recording the live stream (clips ${lenText(opts)}). Clips appear here as chat and sound jump, until the stream ends or you press Stop.`
                      : `Recording ${live} live streams. Clips appear as they happen.`, "ok");
     await tick();                 // the new creator (if one was made) is known before opening it
     if (!failed && S.view === "overview" && liveAt) go("c:" + liveAt); else tick();
   } else if (started) {
-    toast(`${started === 1 ? "Your video is" : started + " videos are"} being clipped now.` + (live ? ` ${live} live ${live === 1 ? "stream is" : "streams are"} being recorded.` : ""), "ok");
+    toast(`${started === 1 ? "Your video is" : started + " videos are"} being clipped now, ${lenText(opts)}.` + (live ? ` ${live} live ${live === 1 ? "stream is" : "streams are"} being recorded.` : ""), "ok");
     if (!failed && S.view === "overview") go(who ? "c:" + who : "library"); else tick();
   } else if (failed) toast("Nothing was started. The reason is shown on the video.", "bad");
 }
