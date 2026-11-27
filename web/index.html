@@ -2650,7 +2650,7 @@ function meAvatar(u) {
   const [a, b] = GRADS[h % GRADS.length];
   return `<span class="avatar me-pic" style="background:linear-gradient(135deg,${a},${b});color:#fff">${esc((u.name || "?")[0].toUpperCase())}</span>`;
 }
-const NT_ICON = {live: "radio", clips: "scissors", post: "warn", fail: "warn", account: "user", feedback: "chat"};
+const NT_ICON = {live: "radio", done: "check", clips: "scissors", post: "warn", fail: "warn", account: "user", feedback: "chat"};
 const ago = t => { const s = Date.now() / 1000 - t; return s < 60 ? "just now" : s < 3600 ? Math.floor(s / 60) + " min ago" : s < 86400 ? Math.floor(s / 3600) + " h ago" : new Date(t * 1000).toLocaleDateString([], {day: "numeric", month: "short"}); };
 function closePops(except) { ["bellpop", "acctpop"].forEach(id => { const p = $("#" + id); if (p !== except && !p.hidden) { p.classList.remove("open"); setTimeout(() => { if (!p.classList.contains("open")) p.hidden = true; }, 180); } });
   $$('[data-act="acctmenu"]').forEach(b => b.setAttribute("aria-expanded", String(except?.id === "acctpop"))); }
@@ -2717,14 +2717,34 @@ function noticeToast(n) {
   $("#toasts").append(el);
   setTimeout(close, 7000);
 }
+/* a notification from the computer itself, so it is seen while PeakCut is in another tab */
+function desktopNotice(n) {
+  if (!("Notification" in window) || Notification.permission !== "granted") return;
+  try {
+    const x = new Notification("PeakCut: " + n.title, {body: n.body || "", tag: "peakcut-" + n.id, icon: "/brand/favicon.svg"});
+    x.onclick = () => { window.focus(); if ((n.link || "").startsWith("/app")) { const [v, tab] = fromPath(n.link); go(v, tab); } x.close(); };
+  } catch {}
+}
+/* a live stream's clipping has finished: a pop-up that stays until it is closed */
+function donePopup(n) {
+  const d = $("#formdlg");
+  if (d.open) return;
+  d.innerHTML = `<form method="dialog" class="dlg"><h2>${ic("check")} Live clipping finished</h2><p class="help">${esc(n.title)}</p>
+    <div class="dlg-foot"><button class="btn" value="no">Close</button>${(n.link || "").startsWith("/app") ? `<button class="btn primary" value="yes" autofocus>See the clips</button>` : ""}</div></form>`;
+  d.returnValue = "no";
+  d.onclose = () => { if (d.returnValue === "yes") { const [v, tab] = fromPath(n.link); go(v, tab); } };
+  d.showModal();
+}
 async function checkNew(first) {
   if (!first && !S.status.unread) return;
   try {
     const d = await api("/api/notifications");
     const top = d.items.reduce((m, n) => Math.max(m, n.id), 0);
     if (first && !lastNotice) { lastNotice = top; localStorage.setItem("lastNotice", top); return; }   // don't replay old ones
-    const fresh = d.items.filter(n => n.id > lastNotice && !n.read).reverse().slice(-3);
-    if (fresh.length) { fresh.forEach(noticeToast); chime(); }
+    const all = d.items.filter(n => n.id > lastNotice && !n.read).reverse(), fresh = all.slice(-3);
+    if (fresh.length) { fresh.forEach(noticeToast); chime(); fresh.forEach(desktopNotice); }
+    const done = all.filter(n => n.kind === "done").pop();
+    if (done) donePopup(done);
     lastNotice = Math.max(lastNotice, top); localStorage.setItem("lastNotice", lastNotice);
   } catch {}
 }
@@ -3508,7 +3528,7 @@ function fromPath(path) {
   const sty = path.match(/^\/app\/styles(?:\/([\w-]{1,40}))?\/?$/);       // the list, a new style, or one being edited
   if (sty) return ["styles", sty[1] || ""];
   if (/^\/app\/(settings\/ai|usage)\/?$/.test(path)) return ["usage"];      // where the key and AI usage used to be
-  const st = path.match(/^\/app\/settings(?:\/(profile|security|apps|speech|storage|updates|app))?\/?$/);
+  const st = path.match(/^\/app\/settings(?:\/(profile|security|apps|alerts|speech|storage|updates|app))?\/?$/);
   if (st) return ["settings", st[1] || null];
   if (/^\/app\/live\/mine\/?$/.test(path)) return ["discover", "mine"];
   const cpm = path.match(/^\/app\/campaigns\/([\w-]{1,40})\/?$/);
@@ -3930,6 +3950,15 @@ async function makeClips() {      // never leaves the button stuck: anything une
     drawAtt(); render(); toast(`Couldn't start: ${e.message || e}`, "bad");
   }
 }
+/* the clip lengths under Options: a message when they can't be used as typed, or "" */
+function lenProblem(o) {
+  const lo = o.min_len, hi = o.max_len;
+  if (lo == null || hi == null) return "";
+  if (!(lo >= 5 && lo <= 120)) return "Shortest clip must be 5 to 120 seconds.";
+  if (!(hi >= 10 && hi <= 180)) return "Longest clip must be 10 to 180 seconds.";
+  if (lo >= hi) return `Shortest clip (${lo} s) must be less than longest clip (${hi} s).`;
+  return "";
+}
 async function makeClipsRun() {
   const A = att();
   if (A.busy) return;
@@ -3946,6 +3975,8 @@ async function makeClipsRun() {
     $("#url")?.focus();
     return;
   }
+  const lenBad = lenProblem(jobOptions());     // say what's wrong with the clip lengths instead of quietly changing them
+  if (lenBad) { toast(lenBad, "bad"); $("#o_min")?.focus(); return; }
   const lang = $("#o_lang")?.value || "en", sp = speechLangs()[lang];
   if (sp && sp.state === "missing" && A.langOk !== lang) return langNote(A, lang);
   $("#langnote")?.remove();
@@ -3977,6 +4008,14 @@ async function makeClipsRun() {
   };
   for (const {l, ph} of links2) {
     l.sending = true; drawAtt();
+    if (l.info?.is_live) {      // a stream that is live now: recorded and clipped as it goes, until it ends
+      try {
+        const j = await send("/api/live/start", {url: l.url, creator: who || "", min_len: opts.min_len, max_len: opts.max_len});
+        l.state = "done"; started++; done(ph, j);
+        toast(`Recording ${l.info.title ? "“" + l.info.title.slice(0, 60) + "”" : "the stream"}. New clips appear on ${j.creator ? "its creator's page" : "the creator's page"} as it goes.`, "ok");
+      } catch (e) { l.state = "bad"; l.msg = e.message; failed++; done(ph); }
+      l.sending = false; drawAtt(); continue;
+    }
     try { const j = await send("/api/jobs", {url: l.url, options: opts, creator: who}); l.state = "done"; started++; done(ph, j); }
     catch (e) { l.state = "bad"; l.msg = e.message; failed++; done(ph); }
     l.sending = false; drawAtt();
@@ -5872,6 +5911,7 @@ const setTabs = () => [
   ...(S.status.accounts === false ? [] : [["profile", "Profile", "user", "Your name, email and how you sign in"],
                                           ["security", "Security", "lock", "Password and signing out"]]),
   ["apps", "Connected apps", "plug", "Where your clips get posted"],
+  ["alerts", "Alerts", "bell", "Emails and pop-ups for new clips"],
   ...(S.status.user?.is_admin ? [["speech", "Speech models", "chat", "The languages PeakCut can hear"],
                                  ["storage", "Storage", "folder", "Where videos and clips are kept"],
                                  ["updates", "Updates", "up", "Get new versions"]] : []),
@@ -5949,6 +5989,20 @@ async function drawSettings() {
                 <div class="row"><button class="btn primary" data-act="storsave">Use this folder</button><button class="btn ghost" data-act="storchange">Cancel</button></div></div>`
             : `<div class="row" style="margin-top:16px"><button class="btn" data-act="storchange">Change folder</button></div>`}</section>`;
     }
+    if (tab === "alerts") {
+      const st = await api("/api/settings");
+      const perm = "Notification" in window ? Notification.permission : "none";
+      body.innerHTML = `<section class="set-sec"><h2>Email</h2><p class="help">While PeakCut clips a live stream it keeps going until the stream ends. It emails you each new clip as it's made, and once more when the stream is over.</p>
+          ${st.mail_ready ? "" : `<div class="note" style="margin:0 0 14px">${ic("warn")}<span><b>Email isn't set up on this computer yet,</b> so nothing will be sent. Fill in the PEAKCUT_SMTP settings in the .env file and restart PeakCut.</span></div>`}
+          <label class="f">Send alerts to<input id="al_email" type="email" placeholder="you@example.com" value="${esc(st.alert_email || "")}" spellcheck="false" autocomplete="email"></label>
+          <p class="sub">Leave it empty to get no emails.</p>
+          <div class="row" style="margin-top:16px"><button class="btn primary" data-act="alsave">Save</button>${st.alert_email && st.mail_ready ? `<button class="btn" data-act="altest">Send a test email</button>` : ""}</div></section>
+        <section class="set-sec"><h2>Pop-ups on this computer</h2><p class="help">New clips and finished streams also pop up in PeakCut and in the bell. Turn this on to get them as notifications from your computer as well, even while PeakCut is in a tab you aren't looking at.</p>
+          ${perm === "granted" ? `<p class="sub">${ic("check")} On for this browser.</p>`
+            : perm === "denied" ? `<p class="sub">Blocked in this browser. Allow notifications for this site in the browser's settings to turn it on.</p>`
+            : perm === "none" ? `<p class="sub">This browser can't show notifications.</p>`
+            : `<div class="row"><button class="btn" data-act="alnotify">Turn on notifications</button></div>`}</section>`;
+    }
     if (tab === "apps") {
       const conn = S.accounts || [];
       const app = (key, name, logo, bg, desc, action, list) => `<div class="appcard"><span class="applogo" style="background:${bg}">${logo}</span>
@@ -5960,6 +6014,7 @@ async function drawSettings() {
       const yt = '<svg viewBox="0 0 28 20" aria-hidden="true"><path fill="#FF0000" d="M27.4 3.12A3.52 3.52 0 0 0 24.92.64C22.73 0 14 0 14 0S5.27 0 3.08.64A3.52 3.52 0 0 0 .6 3.12C0 5.33 0 10 0 10s0 4.67.6 6.88a3.52 3.52 0 0 0 2.48 2.48C5.27 20 14 20 14 20s8.73 0 10.92-.64a3.52 3.52 0 0 0 2.48-2.48C28 14.67 28 10 28 10s0-4.67-.6-6.88z"/><path fill="#fff" d="M11.2 14.29 18.47 10 11.2 5.71z"/></svg>';
       const ig = '<svg viewBox="0 0 24 24" aria-hidden="true"><defs><radialGradient id="pcIgGrad" cx="28%" cy="108%" r="140%"><stop offset="0" stop-color="#FFDD55"/><stop offset=".1" stop-color="#FFDD55"/><stop offset=".5" stop-color="#FF543E"/><stop offset=".7" stop-color="#C837AB"/><stop offset="1" stop-color="#3771C8"/></radialGradient></defs><path fill="url(#pcIgGrad)" d="M12 2.16c3.2 0 3.58.01 4.85.07 1.17.05 1.8.25 2.23.41.56.22.96.48 1.38.9.42.42.68.82.9 1.38.16.42.36 1.06.41 2.23.06 1.27.07 1.65.07 4.85s-.01 3.58-.07 4.85c-.05 1.17-.25 1.8-.41 2.23a3.7 3.7 0 0 1-.9 1.38c-.42.42-.82.68-1.38.9-.42.16-1.06.36-2.23.41-1.27.06-1.65.07-4.85.07s-3.58-.01-4.85-.07c-1.17-.05-1.8-.25-2.23-.41a3.7 3.7 0 0 1-1.38-.9 3.7 3.7 0 0 1-.9-1.38c-.16-.42-.36-1.06-.41-2.23C2.17 15.58 2.16 15.2 2.16 12s.01-3.58.07-4.85c.05-1.17.25-1.8.41-2.23.22-.56.48-.96.9-1.38.42-.42.82-.68 1.38-.9.42-.16 1.06-.36 2.23-.41C8.42 2.17 8.8 2.16 12 2.16zM12 5.84a6.16 6.16 0 1 0 0 12.32 6.16 6.16 0 0 0 0-12.32zm0 10.16a4 4 0 1 1 0-8 4 4 0 0 1 0 8zm6.4-11.85a1.44 1.44 0 1 0 0 2.88 1.44 1.44 0 0 0 0-2.88z"/></svg>';
       const tt = '<svg viewBox="0 0 24 24" aria-hidden="true"><path fill="#25F4EE" transform="translate(-.7 -.7)" d="M19.59 6.69a4.83 4.83 0 0 1-3.77-4.25V2h-3.45v13.67a2.89 2.89 0 0 1-5.2 1.74 2.89 2.89 0 0 1 2.31-4.64c.3 0 .59.04.86.13v-3.5a6.37 6.37 0 0 0-.86-.05A6.34 6.34 0 0 0 3.15 15.7a6.34 6.34 0 0 0 10.86 4.43 6.3 6.3 0 0 0 1.81-4.43V8.73a8.2 8.2 0 0 0 4.77 1.52V6.8a4.85 4.85 0 0 1-1-.11z"/><path fill="#FE2C55" transform="translate(.7 .7)" d="M19.59 6.69a4.83 4.83 0 0 1-3.77-4.25V2h-3.45v13.67a2.89 2.89 0 0 1-5.2 1.74 2.89 2.89 0 0 1 2.31-4.64c.3 0 .59.04.86.13v-3.5a6.37 6.37 0 0 0-.86-.05A6.34 6.34 0 0 0 3.15 15.7a6.34 6.34 0 0 0 10.86 4.43 6.3 6.3 0 0 0 1.81-4.43V8.73a8.2 8.2 0 0 0 4.77 1.52V6.8a4.85 4.85 0 0 1-1-.11z"/><path fill="#000" d="M19.59 6.69a4.83 4.83 0 0 1-3.77-4.25V2h-3.45v13.67a2.89 2.89 0 0 1-5.2 1.74 2.89 2.89 0 0 1 2.31-4.64c.3 0 .59.04.86.13v-3.5a6.37 6.37 0 0 0-.86-.05A6.34 6.34 0 0 0 3.15 15.7a6.34 6.34 0 0 0 10.86 4.43 6.3 6.3 0 0 0 1.81-4.43V8.73a8.2 8.2 0 0 0 4.77 1.52V6.8a4.85 4.85 0 0 1-1-.11z"/></svg>';
+      const fb = '<svg viewBox="0 0 24 24" aria-hidden="true"><path fill="#1877F2" d="M24 12.07C24 5.41 18.63 0 12 0S0 5.4 0 12.07C0 18.1 4.39 23.1 10.13 24v-8.44H7.08v-3.49h3.04V9.41c0-3.02 1.8-4.7 4.54-4.7 1.31 0 2.68.24 2.68.24v2.97h-1.5c-1.5 0-1.96.93-1.96 1.89v2.26h3.33l-.53 3.5h-2.8V24C19.62 23.1 24 18.1 24 12.07z"/></svg>';
       const ok = S.status.connect || {}, admin = me.is_admin;
       const setup = admin ? await api("/api/apps").catch(() => null) : null;
       const GUIDE = {
@@ -5974,9 +6029,17 @@ async function drawSettings() {
            "Paste the app ID and app secret (App settings, Basic) and the configuration ID here."],
           "Works with Instagram Business and Creator accounts linked to a Facebook Page. Until Meta approves your app, only people with a role on the app can connect."],
         tiktok: ["https://developers.tiktok.com/apps", "TikTok for Developers",
-          ["Create an app and add <b>Login Kit</b> and <b>Content Posting API</b> with Direct Post turned on.",
-           "Add the address below as a redirect URI, with the scopes <b>user.info.basic</b> and <b>video.publish</b>.", "Paste the Client key and Client secret here."],
-          "Until TikTok reviews your app, clips are posted as private: only the account owner sees them."]};
+          ["Create an app and add <b>Login Kit</b> and <b>Content Posting API</b> (turn on Direct Post).",
+           "Add the address below as a redirect URI, and the scopes <b>user.info.basic</b>, <b>video.upload</b> and <b>video.publish</b>.",
+           "While the app is in <b>Sandbox</b>, add your TikTok account under <b>Sandbox settings → Target users</b>, or TikTok won't let it sign in.",
+           "Paste the Client key and Client secret here."],
+          "Until TikTok reviews your app, clips go to your TikTok drafts: TikTok tells you in the app, and you post them with one tap."],
+        facebook: ["https://developers.facebook.com/apps", "Meta for Developers",
+          ["Create an app of type <b>Business</b> (use case: <b>Manage everything on your Page</b>).",
+           "Add <b>Facebook Login for Business</b>. While the app is in Development, the address below (localhost) is allowed without adding it.",
+           "Under <b>App settings → Basic</b>, copy the <b>App ID</b> and <b>App secret</b> and paste them here.",
+           "Keep the app in <b>Development</b> mode: as the app's admin you can post to your own Pages without Meta's review."],
+          "When you connect, tick the Page (or Pages) to post to. You must be an admin of the Page."]};
       const card = (pf, name, logo, bg, desc) => {
         const accs = mine(pf), st = setup?.[pf], open = S.setupOpen === pf, g = GUIDE[pf];
         const act = (ok[pf] ? `<a class="btn sm primary" href="/oauth/${pf}/start">${ic("plus")}${accs.length ? "Add another" : "Connect"}</a>`
@@ -5986,7 +6049,11 @@ async function drawSettings() {
             <p class="sub">To let people connect ${name}, register this server once with <a href="${g[0]}" target="_blank" rel="noopener">${g[1]}</a>. It takes about five minutes.</p>
             <ol>${g[2].map(x => `<li>${x}</li>`).join("")}</ol>
             <div class="copyrow"><code>${esc(st.redirect)}</code><button class="btn sm" data-act="copytext" data-t="${esc(st.redirect)}">${ic("copy")}Copy</button></div>
-            ${!st.https && pf !== "youtube" ? `<p class="warnline">${name} only accepts https addresses. Put PeakCut on a domain with https (or a tunnel) and set PEAKCUT_PUBLIC_URL to it first.</p>` : ""}
+            ${!st.https && (pf === "instagram" || pf === "tiktok") ? (setup._tunnel?.installed
+              ? `<p class="warnline">${name} only sends you back to an https address, and PeakCut on this computer has none. Make a temporary one: it only lets the sign-in come back here, nothing else. Then put the new address above into ${name} instead.</p>
+                 <div class="row"><button class="btn" data-act="tunnel">${ic("link")}Make an https address</button></div>`
+              : `<p class="warnline">${name} only sends you back to an https address, and PeakCut on this computer has none. Install Cloudflare's free tunnel program (in Terminal: <code>brew install cloudflared</code>), then reopen this page and press <b>Make an https address</b>.</p>`) : ""}
+            ${st.https && setup._tunnel?.url && (pf === "instagram" || pf === "tiktok") ? `<p class="sub">This is a temporary address: it changes when PeakCut restarts. That only matters when you connect another account; connected accounts keep working.</p>` : ""}
             <div class="fields"><label class="f">${esc(st.id_label)}<input id="app_id" placeholder="${st.ready ? "Saved: " + esc(st.id_hint) + ". Paste a new one to replace it" : ""}" autocomplete="off" spellcheck="false"></label>
               <label class="f">${esc(st.secret_label)}<input id="app_secret" type="password" placeholder="${st.ready ? "Saved. Paste a new one to replace it" : ""}" autocomplete="off"></label>
               <label class="sw span"><input type="checkbox" id="app_open" ${st.open ? "checked" : ""}><span>Open to all users<small>Leave off until ${esc(name)} has approved the app: until then only you see Connect, and only accounts added as testers can sign in.</small></span></label>
@@ -6001,6 +6068,7 @@ async function drawSettings() {
           ${card("youtube", "YouTube", yt, "#FF0000", "Post clips to your channel as Shorts.")}
           ${card("instagram", "Instagram", ig, "linear-gradient(45deg,#F58529,#DD2A7B,#8134AF)", "Post clips as Reels. Needs a Creator or Business account.")}
           ${card("tiktok", "TikTok", tt, "#000", "Post clips straight to your TikTok.")}
+          ${card("facebook", "Facebook", fb, "#1877F2", "Post clips as Reels on your Facebook Page.")}
         </div></section>`;
     }
   } catch (e) { body.innerHTML = `<div class="set-load">${esc(e.message)}</div>`; }
@@ -6647,6 +6715,20 @@ document.addEventListener("click", async e => {
     if (a === "storcancel") { await send("/api/storage", {cancel: true}, "PUT"); toast("Kept the current folder", "ok"); return drawSettings(); }
     if (a === "appsetup") { S.setupOpen = d.p && S.setupOpen !== d.p ? d.p : ""; return drawSettings(); }
     if (a === "copytext") { await navigator.clipboard.writeText(d.t); return toast("Copied", "ok"); }
+    if (a === "alsave") {
+      b.disabled = true;
+      try { await send("/api/settings", {alert_email: $("#al_email").value.trim()}, "PUT"); toast($("#al_email").value.trim() ? "Saved. Alerts go to that address." : "Saved. No alert emails.", "ok"); await drawSettings(); }
+      finally { b.disabled = false; }
+      return;
+    }
+    if (a === "altest") { b.disabled = true; try { await send("/api/alerts/email-test"); toast("Test email sent. Check your inbox (and spam).", "ok"); } finally { b.disabled = false; } return; }
+    if (a === "alnotify") { try { await Notification.requestPermission(); } catch {} return drawSettings(); }
+    if (a === "tunnel") {
+      b.disabled = true; b.textContent = "Starting…";
+      try { await send("/api/tunnel"); toast("Done. Copy the new address into the platform's redirect settings.", "ok"); await drawSettings(); }
+      finally { b.disabled = false; }
+      return;
+    }
     if (a === "appsave") {
       await send("/api/apps", {platform: d.p, client_id: $("#app_id").value, client_secret: $("#app_secret").value, config_id: $("#app_config")?.value ?? null, open: $("#app_open")?.checked ?? null}, "PUT");
       S.setupOpen = ""; S.status = await api("/api/status"); toast("Saved. People can connect now.", "ok"); return drawSettings();

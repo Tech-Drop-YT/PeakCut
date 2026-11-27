@@ -488,6 +488,18 @@ def can_hear() -> bool:
     return ready() and provider() == "gemini"
 
 
+BACKUP_MODEL = "gemini-2.5-flash"   # answers when Google's servers for the chosen Gemini models are overloaded
+
+
+def with_backup(names: list) -> list:
+    """The models to try, then (Gemini only) a backup one. "This model is currently experiencing high demand" is
+    about one model: another one usually answers. Nothing is added for other services or when it is already there."""
+    names = list(names)
+    if not names or provider() != "gemini" or BACKUP_MODEL in names:
+        return names
+    return names + [BACKUP_MODEL]
+
+
 def audio_models() -> list:
     """The models that listen (PEAKCUT_AI_AUDIO_MODELS), else the usual ones. Empty when the service can't hear."""
     if not can_hear():

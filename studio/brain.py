@@ -277,10 +277,13 @@ def ask_ai(prompt, schema=None, purpose="AI call", timeout=None, audio=None, tem
         raise RuntimeError("The AI is not set up on this server.")
     if audio and not ai.can_hear():
         raise RuntimeError("The AI service in use can't listen to audio.")
-    names = ai.audio_models() if audio else ai.fix_models() if cheap else ai.models()
+    chosen = ai.audio_models() if audio else ai.fix_models() if cheap else ai.models()
+    names = ai.with_backup(chosen)
     thinking = ai.fix_thinking() if cheap else ""
     last = None
     for model in names:
+        if model not in chosen and not _busy(last):
+            break                        # the backup is only for when every chosen model was busy
         for attempt in range(TRIES):
             try:
                 if audio:
@@ -305,6 +308,12 @@ def ask_ai(prompt, schema=None, purpose="AI call", timeout=None, audio=None, tem
     ai.note_problem(last)
     _provider_trouble(last)
     raise RuntimeError(f"The AI did not answer. {ai.explain(last) or 'Check the AI page, then try again.'}")
+
+
+def _busy(e) -> bool:
+    """Did the service say it is overloaded or rate-limited (try again later), rather than that something is wrong?"""
+    t = str(e or "")
+    return "HTTP 5" in t or "HTTP 429" in t or "high demand" in t.lower() or "UNAVAILABLE" in t
 
 
 def _provider_trouble(e):

@@ -105,3 +105,14 @@ def admins(key: str, title: str, body: str = "", link: str = "/admin", every: fl
         except Exception:  # noqa: BLE001 - an alert must never break the work that raised it
             pass
     threading.Thread(target=run, daemon=True).start()
+
+
+def email(subject: str, title: str, intro: str, link: str = "", button: str = "Open PeakCut", outro: str = "") -> bool:
+    """An alert email to the address saved in Settings → Alerts, when there is one and email is set up.
+    Returns whether it was sent off."""
+    from . import config, mailer
+    to = accounts.settings().get("alert_email") or ""
+    if not to or not mailer.ready():
+        return False
+    url = config.PUBLIC_URL + (link if link.startswith("/") else "/app")
+    return mailer.send(to, subject, title, intro, button, url, outro, foot=mailer.FOOT_ALERT)

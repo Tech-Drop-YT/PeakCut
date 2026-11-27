@@ -26,7 +26,7 @@ from . import admin as admins
 from . import campaigns, discover
 from . import account, load, shortcut, updates
 from . import (accounts, ai, alerts, auth, brain, config, creators, ctx, db, jobs, live, media, posting,
-               profiles, render, safe, templates, transcribe, usage)
+               mailer, profiles, render, safe, templates, transcribe, tunnel, usage)
 
 from . import tools as _tools  # noqa: E402
 
@@ -126,6 +126,16 @@ class Gate:
             no_keep = {"Cache-Control": "private, no-store"}      # never kept by a browser or CDN
             resp = RedirectResponse(redirect, 303, headers=no_keep) if redirect else JSONResponse({"detail": msg}, status, headers=no_keep)
             await resp(scope, receive, send)
+
+        # The temporary https address (tunnel.py) is only for coming back from a TikTok or Instagram sign-in. That
+        # one page is forwarded to PeakCut's own address; everything else asked of it is refused, so the tunnel is
+        # never a way into PeakCut from the internet.
+        th = tunnel.host()
+        if th and (req.headers.get("host") or "").split(":")[0].lower() == th:
+            if method == "GET" and re.fullmatch(r"/oauth/(tiktok|instagram)/callback", path):
+                q = scope.get("query_string", b"").decode("latin-1")
+                return await deny(303, "", redirect=f"{config.PUBLIC_URL}{path}" + (f"?{q}" if q else ""))
+            return await deny(404, "Not Found")
 
         if method not in ("GET", "HEAD", "OPTIONS"):
             if not _from_here(req):
@@ -2138,6 +2148,67 @@ def go_live(cid: str, body: dict = Body(default={})):
         raise HTTPException(400, str(e))
 
 
+@app.post("/api/live/start")
+def live_from_link(body: dict = Body(...)):
+    """A live stream's link pasted on Home: record it and clip it as it goes, like Start recording on a creator.
+
+    The recording belongs to the creator chosen in the box if there is one, else to the creator who already has this
+    channel, else to a new creator named after the channel (so its clips, settings and log have a home)."""
+    _need_verified()
+    _throttle("golive:" + ctx.uid(), 10, 600)
+    url = str(body.get("url", "")).strip()[:500]
+    if not media.site_allowed(url):
+        raise HTTPException(400, "Paste a full link to a YouTube, Twitch or Kick live stream.")
+    try:
+        media.check_youtube(url)
+    except media.YouTubeBlocked as e:
+        raise HTTPException(503, str(e))
+    try:
+        meta = media.info(url)
+    except Exception as e:  # noqa: BLE001
+        raise HTTPException(400, "Couldn't open that link: " + str(e)[-150:])
+    if not meta.get("is_live"):
+        raise HTTPException(400, "That video isn't live right now. Press Make clips to clip it as a normal video.")
+    cid = str(body.get("creator") or "")
+    c = creators.get(cid) if cid else None
+    if cid and not c:
+        raise HTTPException(404, "No such creator")
+    home = live.normalize(meta.get("channel_url") or "") if meta.get("channel_url") else ""
+    if not c and home:
+        same = home.rstrip("/").lower()
+        c = next((x for x in creators.all_creators()
+                  if any(live.normalize(u).rstrip("/").lower() == same for u in x.get("channels", {}).values())), None)
+    if not c:
+        if len(creators.all_creators()) >= config.MAX_CREATORS:
+            raise HTTPException(400, f"This server allows {config.MAX_CREATORS} creators per account. "
+                                     "Choose one of your creators in the box first.")
+        name = (meta.get("uploader") or "Live stream")[:60]
+        chan = home.removesuffix("/live") if home else ""
+        try:
+            c = creators.create({"name": name, "channel": chan} if chan and media.site_allowed(chan) else {"name": name})
+        except ValueError as e:
+            raise HTTPException(400, str(e))
+        if c.get("channels"):
+            profiles.refresh(c["id"], force=True)
+    # the clip lengths chosen under Options on Home, for this recording only (the creator's Setup is left as it is)
+    lens = {}
+    for k in ("min_len", "max_len"):
+        if body.get(k) not in (None, ""):
+            try:
+                lens[k] = int(float(body[k]))
+            except (TypeError, ValueError):
+                raise HTTPException(400, "Clip lengths must be numbers of seconds.")
+    lo, hi = lens.get("min_len", c["min_len"]), lens.get("max_len", c["max_len"])
+    if lens and not (5 <= lo <= 120 and 10 <= hi <= 180 and lo < hi):
+        raise HTTPException(400, "Clip lengths must be 5 to 120 seconds (shortest) and 10 to 180 seconds (longest), "
+                                 "with the shortest less than the longest.")
+    try:
+        job = live.start_session({**c, **lens}, url)
+    except ValueError as e:
+        raise HTTPException(400, str(e))
+    return {**jobs.public(job), "creator": c["id"]}
+
+
 @app.post("/api/live/{jid}/stop")
 def stop_live(jid: str, body: dict = Body(default={})):
     """Stop a recording. `auto` says what auto-record does next: "skip" waits for their next stream (it doesn't
@@ -2305,7 +2376,7 @@ def overview():
 
 @app.get("/api/settings")
 def get_settings():
-    return accounts.public_settings()
+    return {**accounts.public_settings(), "mail_ready": mailer.ready()}
 
 
 @app.put("/api/settings")
@@ -2314,7 +2385,23 @@ def put_settings(body: dict = Body(...)):
         accounts.save_settings(body)
     except (ValueError, TypeError) as e:
         raise HTTPException(400, str(e))
-    return accounts.public_settings()
+    return {**accounts.public_settings(), "mail_ready": mailer.ready()}
+
+
+@app.post("/api/alerts/email-test")
+def test_alert_email():
+    if not accounts.settings().get("alert_email"):
+        raise HTTPException(400, "Save the email address first.")
+    if not mailer.ready():
+        raise HTTPException(400, "Email isn't set up on this computer yet. Fill in the PEAKCUT_SMTP settings in the "
+                                 ".env file (see .env.example), then restart PeakCut.")
+    try:
+        auth.throttle("alertmail:" + ctx.uid(), 5, 600)
+    except auth.AuthError as e:
+        raise HTTPException(429, str(e))
+    alerts.email("PeakCut test email", "Alert emails are working",
+                 "This is how PeakCut tells you about new clips from a live stream, and when the stream has ended.")
+    return {"ok": True}
 
 
 @app.get("/api/accounts")
@@ -2441,6 +2528,17 @@ def storage_put(request: Request, body: dict = Body(...)):
 @app.get("/api/apps")
 def apps_get(request: Request):
     _admin(request)
+    return accounts.apps_public()
+
+
+@app.post("/api/tunnel")
+def tunnel_start(request: Request):
+    """Start the temporary https address for coming back from a TikTok or Instagram sign-in."""
+    _admin(request)
+    try:
+        tunnel.start()
+    except RuntimeError as e:
+        raise HTTPException(400, str(e))
     return accounts.apps_public()
 
 
