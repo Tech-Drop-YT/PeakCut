@@ -114,7 +114,8 @@ def main() -> int:
                 ("no working AI key, no clipping", ["tests/test_need_key.py"]),
                 ("YouTube live chat: read, on the stream's clock, jumps noticed", ["tests/test_yt_chat.py"]),
                 ("TikTok sign-in check and drafts, Facebook Pages, the https address for sign-ins", ["tests/test_connect_pages.py"]),
-                ("live clip alerts, a backup AI model, hashtags that matter", ["tests/test_alerts.py"])]
+                ("live clip alerts, a backup AI model, hashtags that matter", ["tests/test_alerts.py"]),
+                ("signing up with an invite code", ["tests/test_invite.py"])]
         for name, args in runs:
             print(f"\n=== {name} ===", flush=True)
             r = subprocess.run([sys.executable, *args], cwd=ROOT, env=env, capture_output=True, text=True, encoding="utf-8", errors="replace")

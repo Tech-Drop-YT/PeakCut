@@ -627,7 +627,8 @@ def favicon():
 @app.get("/api/public")
 def public_config():
     from . import mailer
-    return {"google": auth.google_ready(), "mail": mailer.ready(), "verify_email": config.VERIFY_EMAIL}
+    return {"google": auth.google_ready(), "mail": mailer.ready(), "verify_email": config.VERIFY_EMAIL,
+            "invite": bool(config.SIGNUP_CODE)}
 
 
 def _signed_in(request: Request, user, first: bool, redirect=None):
@@ -641,7 +642,8 @@ def _signed_in(request: Request, user, first: bool, redirect=None):
 def signup(request: Request, body: dict = Body(...)):
     try:
         auth.throttle("signup:" + _ip(request), 8, 3600)
-        user, first = auth.signup(str(body.get("email", "")), str(body.get("password", "")), str(body.get("name", "")))
+        user, first = auth.signup(str(body.get("email", "")), str(body.get("password", "")), str(body.get("name", "")),
+                                  str(body.get("code", ""))[:100])
     except auth.AuthError as e:
         raise HTTPException(400, str(e))
     if not auth.is_verified(user.id):

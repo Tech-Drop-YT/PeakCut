@@ -115,6 +115,7 @@ input::placeholder{color:var(--faint)}
   <form id="f" novalidate>
     <div class="err" id="err" role="alert"></div>
     <label id="namebox">Your name<input id="name" autocomplete="name" placeholder="What should we call you?" maxlength="80"></label>
+    <label id="codebox" hidden>Invite code<input id="code" autocomplete="off" spellcheck="false" placeholder="The code you were given" maxlength="100"></label>
     <label>Email<input id="email" type="email" autocomplete="email" placeholder="you@example.com" required></label>
     <label><span class="pwrow">Password<a href="/reset" id="forgot">Forgot password?</a></span><span class="pwbox"><input id="password" type="password" required minlength="8" placeholder="Your password"><button type="button" id="pwshow" aria-label="Show password" aria-pressed="false"><svg viewBox="0 0 256 256" aria-hidden="true"><path d="M247.31,124.76c-.35-.79-8.82-19.58-27.65-38.41C194.57,61.26,162.88,48,128,48S61.43,61.26,36.34,86.35C17.51,105.18,9,124,8.69,124.76a8,8,0,0,0,0,6.5c.35.79,8.82,19.57,27.65,38.4C61.43,194.74,93.12,208,128,208s66.57-13.26,91.66-38.34c18.83-18.83,27.3-37.61,27.65-38.4A8,8,0,0,0,247.31,124.76ZM128,192c-30.78,0-57.67-11.19-79.93-33.25A133.47,133.47,0,0,1,25,128,133.33,133.33,0,0,1,48.07,97.25C70.33,75.19,97.22,64,128,64s57.67,11.19,79.93,33.25A133.46,133.46,0,0,1,231.05,128C223.84,141.46,192.43,192,128,192Zm0-112a48,48,0,1,0,48,48A48.05,48.05,0,0,0,128,80Zm0,80a32,32,0,1,1,32-32A32,32,0,0,1,128,160Z"/></svg></button></span><span class="hint" id="pwhint">At least 8 characters.</span></label>
     <button class="btn primary" id="go"></button>
@@ -154,6 +155,7 @@ if (qs.get("verified")) { const n = document.createElement("div"); n.className =
 const checkEmail = mail => { $("ckmail").textContent = mail || "your email"; $("formside").hidden = true; $("check").classList.add("on"); $("h").hidden = $("p").hidden = true; };
 fetch("/api/public").then(r => r.json()).then(p => {
   if (p.google) { $("google").hidden = false; $("or").hidden = false; }
+  if (p.invite && up) $("codebox").hidden = false;      // sign-up here needs an invite code
 }).catch(() => {});
 $("f").addEventListener("submit", async e => {
   e.preventDefault(); $("err").classList.remove("on");
@@ -162,7 +164,7 @@ $("f").addEventListener("submit", async e => {
   $("go").disabled = true;
   try {
     const r = await fetch(up ? "/api/auth/signup" : "/api/auth/login", {method:"POST", headers:{"Content-Type":"application/json"},
-      body:JSON.stringify({email, password, name:$("name").value.trim()})});
+      body:JSON.stringify({email, password, name:$("name").value.trim(), code:$("code").value.trim()})});
     const d = await r.json().catch(() => ({}));
     if (d.confirm) { checkEmail(d.email || email); return; }
     if (!r.ok) throw new Error(typeof d.detail === "string" ? d.detail : "Something went wrong. Try again.");

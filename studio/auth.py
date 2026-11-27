@@ -199,8 +199,19 @@ def _create(email: str, name: str, password_hash=None, google_sub=None):
     return get_user(uid), first
 
 
-def signup(email: str, password: str, name: str = ""):
+INVITE_NEEDED = "Signing up here needs an invite code. Ask the person who runs this PeakCut for it."
+
+
+def invite_ok(code: str) -> bool:
+    """Is this the invite code (or is none needed)? Compared in constant time, ignoring case and spaces at the ends."""
+    want = config.SIGNUP_CODE.lower()
+    return not want or hmac.compare_digest(str(code or "").strip().lower().encode(), want.encode())
+
+
+def signup(email: str, password: str, name: str = "", code: str = ""):
     """A new account with an email and password. Only a salted scrypt hash of the password is kept."""
+    if not invite_ok(code):
+        raise AuthError(INVITE_NEEDED if not str(code or "").strip() else "That invite code isn't right.")
     _check_password_rules(password)
     return _create(email, name, password_hash=hash_password(password))
 
@@ -397,6 +408,9 @@ def google_finish(code: str, state: str):
         mark_verified(u.id)
         save_photo(u.id, pic)
         return get_user(u.id), False, st[1]
+    if config.SIGNUP_CODE:          # a new account through Google would skip the invite code
+        raise AuthError("New accounts need an invite code: create yours with your email and the code first. "
+                        "After that you can also sign in with Google.")
     u, first = _create(email, info.get("name") or "", google_sub=info["sub"])
     save_photo(u.id, pic)
     return u, first, st[1]
