@@ -73,7 +73,10 @@ def keywords(text, title="", count=2) -> list:
             continue
         name = r[:1].isupper() and i > 0 and raw[i - 1][-1:] not in ".?!"
         score[w] = score.get(w, 0) + 1 + (2 if name else 0) + (2 if w in in_title else 0)
-    best = sorted((w for w in score if score[w] >= 2), key=lambda w: (-score[w], -len(w), w))
+    # A word only becomes a tag when it matters: a name, a word in the title, or said again and again. "please",
+    # "burn" or "wheres" said twice is chatter, not a topic.
+    best = sorted((w for w in score if score[w] >= 4 or (score[w] >= 2 and len(w) >= 5 and w in in_title)),
+                  key=lambda w: (-score[w], -len(w), w))
     return best[:count]
 
 

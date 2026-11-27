@@ -913,6 +913,9 @@ const ic = n => `<svg viewBox="0 0 256 256" aria-hidden="true">${I[n]}</svg>`;
 const navIc = (n, v) => ic(S.view === v && I[n + "_f"] ? n + "_f" : n);
 const fmt = s => { s = Math.max(0, Math.round(s)); const h = Math.floor(s / 3600), m = Math.floor(s % 3600 / 60); return (h ? h + ":" + String(m).padStart(2, "0") : m) + ":" + String(s % 60).padStart(2, "0"); };
 const clock = t => new Date(t * 1000).toLocaleString([], {weekday:"short", hour:"2-digit", minute:"2-digit"});
+/* a time as a date-and-time box wants it (this computer's own time zone), and back */
+const localInput = t => { const d = new Date(t * 1000); d.setMinutes(d.getMinutes() - d.getTimezoneOffset()); return d.toISOString().slice(0, 16); };
+const fromInput = v => v ? new Date(v).getTime() / 1000 : NaN;
 const when = t => new Date(t * 1000).toLocaleString([], {month:"short", day:"numeric", hour:"2-digit", minute:"2-digit"});
 const opts = (map, val) => Object.entries(map).map(([k, v]) => `<option value="${esc(k)}"${String(k) === String(val) ? " selected" : ""}>${esc(v)}</option>`).join("");
 
@@ -937,6 +940,23 @@ function ask(title, text, okLabel = "Confirm", danger = false) {
     d.innerHTML = `<form method="dialog" class="dlg"><h2>${esc(title)}</h2><p class="help">${esc(text)}</p>
       <div class="dlg-foot"><button class="btn" value="no">Cancel</button><button class="btn ${danger ? "danger" : "primary"}" value="yes" autofocus>${esc(okLabel)}</button></div></form>`;
     d.onclose = () => res(d.returnValue === "yes"); d.returnValue = "no"; d.showModal();
+  });
+}
+
+/* pick a new date and time for a queued post: the time picked, or null when closed */
+function pickTime(t) {
+  return new Promise(res => {
+    const d = $("#formdlg");
+    d.innerHTML = `<form method="dialog" class="dlg"><h2>Change when it's posted</h2>
+      <label class="f">Date and time<input type="datetime-local" id="pt_at" min="${localInput(Date.now() / 1000)}" value="${localInput(Math.max(t, Date.now() / 1000 + 600))}" required></label>
+      <div class="dlg-foot"><button class="btn" value="no" formnovalidate>Cancel</button><button class="btn primary" value="yes">Save</button></div></form>`;
+    d.onclose = () => {
+      if (d.returnValue !== "yes") return res(null);
+      const at = fromInput($("#pt_at").value);
+      if (!(at > Date.now() / 1000 - 60)) { toast("Pick a date and time in the future.", "bad"); return res(null); }
+      res(at);
+    };
+    d.returnValue = "no"; d.showModal();
   });
 }
 
@@ -1143,7 +1163,7 @@ function meAvatar(u) {
   const [a, b] = GRADS[h % GRADS.length];
   return `<span class="avatar me-pic" style="background:linear-gradient(135deg,${a},${b});color:#fff">${esc((u.name || "?")[0].toUpperCase())}</span>`;
 }
-const NT_ICON = {live: "radio", clips: "scissors", post: "warn", fail: "warn", account: "user", feedback: "chat"};
+const NT_ICON = {live: "radio", done: "check", clips: "scissors", post: "warn", fail: "warn", account: "user", feedback: "chat"};
 const ago = t => { const s = Date.now() / 1000 - t; return s < 60 ? "just now" : s < 3600 ? Math.floor(s / 60) + " min ago" : s < 86400 ? Math.floor(s / 3600) + " h ago" : new Date(t * 1000).toLocaleDateString([], {day: "numeric", month: "short"}); };
 function closePops(except) { ["bellpop", "acctpop"].forEach(id => { const p = $("#" + id); if (p !== except && !p.hidden) { p.classList.remove("open"); setTimeout(() => { if (!p.classList.contains("open")) p.hidden = true; }, 180); } });
   $$('[data-act="acctmenu"]').forEach(b => b.setAttribute("aria-expanded", String(except?.id === "acctpop"))); }
@@ -1210,14 +1230,34 @@ function noticeToast(n) {
   $("#toasts").append(el);
   setTimeout(close, 7000);
 }
+/* a notification from the computer itself, so it is seen while PeakCut is in another tab */
+function desktopNotice(n) {
+  if (!("Notification" in window) || Notification.permission !== "granted") return;
+  try {
+    const x = new Notification("PeakCut: " + n.title, {body: n.body || "", tag: "peakcut-" + n.id, icon: "/brand/favicon.svg"});
+    x.onclick = () => { window.focus(); if ((n.link || "").startsWith("/app")) { const [v, tab] = fromPath(n.link); go(v, tab); } x.close(); };
+  } catch {}
+}
+/* a live stream's clipping has finished: a pop-up that stays until it is closed */
+function donePopup(n) {
+  const d = $("#formdlg");
+  if (d.open) return;
+  d.innerHTML = `<form method="dialog" class="dlg"><h2>${ic("check")} Live clipping finished</h2><p class="help">${esc(n.title)}</p>
+    <div class="dlg-foot"><button class="btn" value="no">Close</button>${(n.link || "").startsWith("/app") ? `<button class="btn primary" value="yes" autofocus>See the clips</button>` : ""}</div></form>`;
+  d.returnValue = "no";
+  d.onclose = () => { if (d.returnValue === "yes") { const [v, tab] = fromPath(n.link); go(v, tab); } };
+  d.showModal();
+}
 async function checkNew(first) {
   if (!first && !S.status.unread) return;
   try {
     const d = await api("/api/notifications");
     const top = d.items.reduce((m, n) => Math.max(m, n.id), 0);
     if (first && !lastNotice) { lastNotice = top; localStorage.setItem("lastNotice", top); return; }   // don't replay old ones
-    const fresh = d.items.filter(n => n.id > lastNotice && !n.read).reverse().slice(-3);
-    if (fresh.length) { fresh.forEach(noticeToast); chime(); }
+    const all = d.items.filter(n => n.id > lastNotice && !n.read).reverse(), fresh = all.slice(-3);
+    if (fresh.length) { fresh.forEach(noticeToast); chime(); fresh.forEach(desktopNotice); }
+    const done = all.filter(n => n.kind === "done").pop();
+    if (done) donePopup(done);
     lastNotice = Math.max(lastNotice, top); localStorage.setItem("lastNotice", lastNotice);
   } catch {}
 }
@@ -1322,7 +1362,7 @@ function pathFor(v, tab) {
 function fromPath(path) {
   const m = path.match(/^\/app\/creators\/([^/]+)(?:\/(setup|activity|clips))?\/?$/);
   if (m) return ["c:" + decodeURIComponent(m[1]), m[2] || "clips"];
-  const st = path.match(/^\/app\/settings(?:\/(ai|profile|security|apps|storage))?\/?$/);
+  const st = path.match(/^\/app\/settings(?:\/(ai|profile|security|apps|alerts|storage))?\/?$/);
   if (st) return ["settings", st[1] || null];
   const k = Object.keys(ROUTES).find(x => ROUTES[x] && path.replace(/\/$/, "") === "/app/" + ROUTES[x]);
   return [k || "overview", "clips"];
@@ -1381,6 +1421,7 @@ function drawAdd(variant) {
     </div>
     <div class="composer-opts" inert><div class="og">
       ${langSeg(c?.lang || "en")}
+      ${capSeg(c?.caption_lang || "auto")}
       <div class="ob wide"><div class="ot">Clips</div><div class="nsteps">
         ${stepper("o_max", "How many", c?.max_clips ?? 6, 1, 20, 1, "")}
         ${stepper("o_min", "Shortest clip, seconds", c?.min_len ?? 15, 5, 120, 5, "s")}
@@ -1414,11 +1455,22 @@ function langSeg(val) {
   return `<div class="ob"><div class="ot">Spoken language</div><input type="hidden" id="o_lang" value="${esc(val)}"><div class="seg" role="group" aria-label="Spoken language">${Object.entries(L).map(([k, m]) =>
     `<button type="button" data-seg="o_lang" data-v="${esc(k)}" aria-pressed="${k === val}">${esc(langName(k))}<small>${k === "en" ? "Default" : m.state === "ready" ? "Ready" : m.state === "downloading" ? "Downloading" : `Adds ${esc(m.size_mb)} MB once`}</small></button>`).join("")}</div></div>`;
 }
+/* The language the captions are written in. Roman Urdu is Urdu and Hindi in English letters, as people type in chats. */
+const CAP_LANGS = {auto: ["As spoken", "Default"], roman: ["Roman Urdu", "yaar kya hai"], en: ["English", "Translated"]};
+function capSeg(val) {
+  if (!CAP_LANGS[val]) val = "auto";
+  return `<div class="ob"><div class="ot">Caption language</div><input type="hidden" id="o_caplang" value="${esc(val)}"><div class="seg" role="group" aria-label="Caption language">${Object.entries(CAP_LANGS).map(([k, [l, h]]) =>
+    `<button type="button" data-seg="o_caplang" data-v="${k}" aria-pressed="${k === val}">${l}<small>${h}</small></button>`).join("")}</div></div>`;
+}
+function setCapLang(v) {
+  const i = $("#o_caplang"); if (!i || !CAP_LANGS[v]) return;
+  i.value = v; i.parentElement.querySelectorAll("[data-seg]").forEach(b => b.setAttribute("aria-pressed", String(b.dataset.v === v)));
+}
 function setLang(v) {   // when the creator is changed in the add bar, their language comes with them
   const i = $("#o_lang"); if (!i || !speechLangs()[v]) return;
   i.value = v; i.parentElement.querySelectorAll("[data-seg]").forEach(b => b.setAttribute("aria-pressed", String(b.dataset.v === v)));
 }
-document.addEventListener("change", e => { if (e.target.id === "o_creator") setLang(S.creators.find(x => x.id === e.target.value)?.lang || "en"); });
+document.addEventListener("change", e => { if (e.target.id === "o_creator") { const cr = S.creators.find(x => x.id === e.target.value); setLang(cr?.lang || "en"); setCapLang(cr?.caption_lang || "auto"); } });
 const CAP_LOOK = {bounce:{font:"'Archivo Black'", hl:"#FFFF00", up:true}, hype:{font:"Anton", hl:"#FF3C3C", up:true}, clean:{font:"Poppins", hl:"#6BD7FF", up:false, w:800}};
 function capPrev(k) {
   const s = CAP_LOOK[k] || {font:"inherit", hl:"#FF8B33", up:true};
@@ -1492,7 +1544,7 @@ function lenText(o) {
 function jobOptions() {
   const n = id => { const v = $(id).value; return v === "" ? null : Number(v); };
   const o = {max_clips:n("#o_max"), min_len:n("#o_min"), max_len:n("#o_maxlen"), captions:$("#o_captions").checked, style:$("#o_style").value, layout:$("#o_layout").value, quality:n("#o_quality"),
-    hook_text:$("#o_hook").value.trim(), description_text:$("#o_desc").value.trim(), lang:$("#o_lang")?.value || "en"};
+    hook_text:$("#o_hook").value.trim(), description_text:$("#o_desc").value.trim(), lang:$("#o_lang")?.value || "en", caption_lang:$("#o_caplang")?.value || "auto"};
   if (n("#o_from") !== null) o.range_start = n("#o_from") * 60;
   if (n("#o_to") !== null) o.range_end = n("#o_to") * 60;
   return o;
@@ -1927,6 +1979,7 @@ function drawCreatorForm() {
   box.innerHTML = `<div class="card"><h2>Their stream</h2><p class="help">Where to record from, and whether to start by itself.</p>
       <div class="chans">${channelRows(c)}</div>
       <div class="fields" style="margin-top:14px"><label class="sw span"><input type="checkbox" data-k="auto_watch" ${c.auto_watch ? "checked" : ""}><span>Record automatically when they go live<small>Checks straight away, then every two minutes.</small></span></label>
+        <label class="f">Caption language<select data-k="caption_lang">${opts({auto: "As spoken", roman: "Roman Urdu (yaar kya hai)", en: "English (translated)"}, c.caption_lang || "auto")}</select><small class="sub" style="font-weight:400">For their live clips and as the choice for their videos. Roman Urdu writes Urdu and Hindi in English letters.</small></label>
         <label class="f">Language they speak<select data-k="lang">${opts(Object.fromEntries(Object.keys(speechLangs()).map(k => [k, langName(k)])), c.lang || "en")}</select><small class="sub" style="font-weight:400">Used for live recordings and as the choice for their videos.${(c.lang && c.lang !== "en" && speechLangs()[c.lang]?.state !== "ready") ? " Its speech model isn't added yet: see Settings → Speech models." : ""}</small></label></div></div>
     <div class="card"><h2>How the AI decides</h2><p class="help">Two separate AI checks. The words judge reads only what was said. The reaction judge sees only how loud the streamer got and how busy chat was, never the words.</p>
       <div class="fields">
@@ -1999,7 +2052,7 @@ function nextSteps(o) {
   const st = [];
   if (!S.creators.length) st.push(["Add your first creator", "Give each streamer their own workspace, settings and folder.", "newcreator"]);
   if (!S.jobs.length) st.push(["Make your first clips", "Paste a video link in the box above.", "focusurl"]);
-  if (!S.accounts.length) st.push(["Connect a posting account", "YouTube, Instagram or TikTok, in one click.", "go:settings"]);
+  if (!S.accounts.length) st.push(["Connect a posting account", "YouTube, TikTok, a Facebook Page or Instagram.", "go:settings"]);
   if (S.creators.length && !S.creators.some(c => c.auto_watch)) st.push(["Turn on auto-record", "Record by itself whenever a creator goes live.", "go:c:" + S.creators[0].id + ":setup"]);
   return st;
 }
@@ -2008,7 +2061,7 @@ function drawOverview() {
   const sum = k => o.creators.reduce((a, r) => a + r[k], 0);
   const d14 = k => (o.daily || []).reduce((a, d) => a + d[k], 0);
   const state = r => r.state === "recording" ? `<span class="pill live"><span class="dot"></span>Recording</span>` : r.state === "waiting" ? `<span class="pill warn">Waiting for live</span>` : `<span class="pill">Idle</span>`;
-  const pst = p => p.status === "posted" ? `<span class="pill ok">Posted</span>` : p.status === "failed" ? `<span class="pill bad">Failed</span>` : p.status === "posting" ? `<span class="pill warn">Posting now</span>` : `<span class="pill warn">${clock(p.due_at)}</span>`;
+  const pst = p => p.status === "posted" ? `<span class="pill ok">Posted</span>` : p.status === "failed" ? `<span class="pill bad">Failed</span>` : p.status === "posting" ? `<span class="pill warn">Posting now</span>` : `<span class="pill warn">${when(p.due_at)}</span>`;
   const steps = nextSteps(o);
   put(box, `<div class="tiles">
       <div class="tile"><i>${ic("radio")}</i><b>${o.recording}</b><span>Recording now</span></div>
@@ -2033,7 +2086,7 @@ function drawOverview() {
         <button class="btn ${o.paused ? "primary" : ""}" data-act="pause">${ic(o.paused ? "play" : "pause")}${o.paused ? "Resume posting" : "Pause all posting"}</button></div>
       ${o.posts.length ? `<div class="scroll"><table class="stack"><tr><th>When</th><th>Clip</th><th>Creator</th><th>Account</th><th class="num">Views</th><th></th></tr>
       ${o.posts.map(p => `<tr><td data-l="Status">${pst(p)}</td><td data-l="Clip" class="c-main">${p.url ? `<a class="lnk" href="${esc(p.url)}" target="_blank" rel="noopener">${esc(p.title)}</a>` : esc(p.title)}${p.error ? `<div class="err" style="margin:2px 0 0">${esc(p.error)}</div>` : ""}</td><td data-l="Creator">${esc(p.creator_name || "None")}</td><td data-l="Account">${esc(p.account_name)}</td><td data-l="Views" class="num">${p.views ?? "–"}</td>
-        <td class="c-act" style="text-align:right">${p.status === "scheduled" ? `<button class="btn sm" data-act="pcancel" data-id="${p.id}">Cancel</button>` : p.status === "failed" ? `<button class="btn sm" data-act="pretry" data-id="${p.id}">Retry</button>` : ""}</td></tr>`).join("")}</table></div>`
+        <td class="c-act" style="text-align:right">${p.status === "scheduled" ? `<button class="btn sm" data-act="ptime" data-id="${p.id}" data-t="${p.due_at}">${ic("clock")}Change time</button> <button class="btn sm" data-act="pcancel" data-id="${p.id}">Cancel</button>` : p.status === "failed" ? `<button class="btn sm" data-act="pretry" data-id="${p.id}">Retry</button>` : ""}</td></tr>`).join("")}</table></div>`
       : `<p class="help">Nothing queued or posted yet.</p>`}</div>`);
 }
 
@@ -2089,6 +2142,7 @@ const setTabs = () => [
   ...(S.status.accounts === false ? [] : [["profile", "Profile", "user", "Your name, email and how you sign in"],
                                           ["security", "Security", "lock", "Password and signing out"]]),
   ["apps", "Connected apps", "plug", "Where your clips get posted"],
+  ["alerts", "Alerts", "bell", "Emails and pop-ups for new clips"],
   ...(S.status.user?.is_admin ? [["speech", "Speech models", "chat", "The languages PeakCut can hear"],
                                  ["storage", "Storage", "folder", "Where videos and clips are kept"]] : [])];
 function aiHints() {
@@ -2172,6 +2226,20 @@ async function drawSettings() {
                 <div class="row"><button class="btn primary" data-act="storsave">Use this folder</button><button class="btn ghost" data-act="storchange">Cancel</button></div></div>`
             : `<div class="row" style="margin-top:16px"><button class="btn" data-act="storchange">Change folder</button></div>`}</section>`;
     }
+    if (tab === "alerts") {
+      const st = await api("/api/settings");
+      const perm = "Notification" in window ? Notification.permission : "none";
+      body.innerHTML = `<section class="set-sec"><h2>Email</h2><p class="help">While PeakCut clips a live stream it keeps going until the stream ends. It emails you each new clip as it's made, and once more when the stream is over.</p>
+          ${st.mail_ready ? "" : `<div class="note" style="margin:0 0 14px">${ic("warn")}<span><b>Email isn't set up on this computer yet,</b> so nothing will be sent. Fill in the PEAKCUT_SMTP settings in the .env file and restart PeakCut.</span></div>`}
+          <label class="f">Send alerts to<input id="al_email" type="email" placeholder="you@example.com" value="${esc(st.alert_email || "")}" spellcheck="false" autocomplete="email"></label>
+          <p class="sub">Leave it empty to get no emails.</p>
+          <div class="row" style="margin-top:16px"><button class="btn primary" data-act="alsave">Save</button>${st.alert_email && st.mail_ready ? `<button class="btn" data-act="altest">Send a test email</button>` : ""}</div></section>
+        <section class="set-sec"><h2>Pop-ups on this computer</h2><p class="help">New clips and finished streams also pop up in PeakCut and in the bell. Turn this on to get them as notifications from your computer as well, even while PeakCut is in a tab you aren't looking at.</p>
+          ${perm === "granted" ? `<p class="sub">${ic("check")} On for this browser.</p>`
+            : perm === "denied" ? `<p class="sub">Blocked in this browser. Allow notifications for this site in the browser's settings to turn it on.</p>`
+            : perm === "none" ? `<p class="sub">This browser can't show notifications.</p>`
+            : `<div class="row"><button class="btn" data-act="alnotify">Turn on notifications</button></div>`}</section>`;
+    }
     if (tab === "apps") {
       const conn = S.accounts || [];
       const app = (key, name, logo, bg, desc, action, list) => `<div class="appcard"><span class="applogo" style="background:${bg}">${logo}</span>
@@ -2182,21 +2250,32 @@ async function drawSettings() {
       const yt = '<svg viewBox="0 0 24 24"><path fill="#fff" d="M23.5 6.19a3.02 3.02 0 0 0-2.12-2.14C19.5 3.55 12 3.55 12 3.55s-7.5 0-9.38.5A3.02 3.02 0 0 0 .5 6.19C0 8.07 0 12 0 12s0 3.93.5 5.81a3.02 3.02 0 0 0 2.12 2.14c1.88.5 9.38.5 9.38.5s7.5 0 9.38-.5a3.02 3.02 0 0 0 2.12-2.14C24 15.93 24 12 24 12s0-3.93-.5-5.81zM9.55 15.57V8.43L15.82 12l-6.27 3.57z"/></svg>';
       const ig = '<svg viewBox="0 0 24 24"><path fill="#fff" d="M12 2.16c3.2 0 3.58.01 4.85.07 1.17.05 1.8.25 2.23.41.56.22.96.48 1.38.9.42.42.68.82.9 1.38.16.42.36 1.06.41 2.23.06 1.27.07 1.65.07 4.85s-.01 3.58-.07 4.85c-.05 1.17-.25 1.8-.41 2.23a3.7 3.7 0 0 1-.9 1.38c-.42.42-.82.68-1.38.9-.42.16-1.06.36-2.23.41-1.27.06-1.65.07-4.85.07s-3.58-.01-4.85-.07c-1.17-.05-1.8-.25-2.23-.41a3.7 3.7 0 0 1-1.38-.9 3.7 3.7 0 0 1-.9-1.38c-.16-.42-.36-1.06-.41-2.23C2.17 15.58 2.16 15.2 2.16 12s.01-3.58.07-4.85c.05-1.17.25-1.8.41-2.23.22-.56.48-.96.9-1.38.42-.42.82-.68 1.38-.9.42-.16 1.06-.36 2.23-.41C8.42 2.17 8.8 2.16 12 2.16zM12 5.84a6.16 6.16 0 1 0 0 12.32 6.16 6.16 0 0 0 0-12.32zm0 10.16a4 4 0 1 1 0-8 4 4 0 0 1 0 8zm6.4-11.85a1.44 1.44 0 1 0 0 2.88 1.44 1.44 0 0 0 0-2.88z"/></svg>';
       const tt = '<svg viewBox="0 0 24 24"><path fill="#fff" d="M19.59 6.69a4.83 4.83 0 0 1-3.77-4.25V2h-3.45v13.67a2.89 2.89 0 0 1-5.2 1.74 2.89 2.89 0 0 1 2.31-4.64c.3 0 .59.04.86.13v-3.5a6.37 6.37 0 0 0-.86-.05A6.34 6.34 0 0 0 3.15 15.7a6.34 6.34 0 0 0 10.86 4.43 6.3 6.3 0 0 0 1.81-4.43V8.73a8.2 8.2 0 0 0 4.77 1.52V6.8a4.85 4.85 0 0 1-1-.11z"/></svg>';
+      const fb = '<svg viewBox="0 0 24 24"><path fill="#fff" d="M24 12.07C24 5.41 18.63 0 12 0S0 5.4 0 12.07C0 18.1 4.39 23.1 10.13 24v-8.44H7.08v-3.49h3.04V9.41c0-3.02 1.8-4.7 4.54-4.7 1.31 0 2.68.24 2.68.24v2.97h-1.5c-1.5 0-1.96.93-1.96 1.89v2.26h3.33l-.53 3.5h-2.8V24C19.62 23.1 24 18.1 24 12.07z"/></svg>';
       const ok = S.status.connect || {}, admin = me.is_admin;
       const setup = admin ? await api("/api/apps").catch(() => null) : null;
       const GUIDE = {
         youtube: ["https://console.cloud.google.com/apis/credentials", "Google Cloud",
           ["Create a project and turn on <b>YouTube Data API v3</b>.", "Create an <b>OAuth client ID</b> of type <b>Web application</b>.",
-           "Add the address below under <b>Authorised redirect URIs</b>.", "Paste its Client ID and Client secret here."],
-          "Until Google verifies your app, people see a warning when they connect, and uploads stay private."],
+           "Add the address below under <b>Authorised redirect URIs</b>, exactly as it is, and save. (Without it Google says <b>redirect_uri_mismatch</b>.)",
+           "On the <b>OAuth consent screen</b> (Audience), press <b>Publish app</b>, so your connection doesn't run out every 7 days.",
+           "Paste its Client ID and Client secret here."],
+          "When you connect, Google warns that the app isn't verified: press Advanced, then Go to the app. Uploads stay private until your project passes Google's free YouTube API audit (search \"YouTube API Services audit form\")."],
+        facebook: ["https://developers.facebook.com/apps", "Meta for Developers",
+          ["Create an app of type <b>Business</b> (use case: <b>Manage everything on your Page</b>).",
+           "Add <b>Facebook Login for Business</b>, and in its settings add the address below under <b>Valid OAuth Redirect URIs</b>.",
+           "Under <b>App settings → Basic</b>, copy the <b>App ID</b> and <b>App secret</b> and paste them here.",
+           "Keep the app in <b>Development</b> mode: as the app's admin you can post to your own Pages without Meta's review."],
+          "When you connect, tick the Page (or Pages) to post to. You must be an admin of the Page."],
         instagram: ["https://developers.facebook.com/apps", "Meta for Developers",
           ["Create a <b>Business</b> app and add <b>Instagram</b> (API setup with Instagram login).",
            "Under <b>Business login settings</b>, add the address below as a redirect URL.", "Paste the <b>Instagram app ID</b> and <b>Instagram app secret</b> here."],
           "Works with Creator and Business Instagram accounts. Until Meta reviews your app, only accounts you add as testers can connect."],
         tiktok: ["https://developers.tiktok.com/apps", "TikTok for Developers",
-          ["Create an app and add <b>Login Kit</b> and <b>Content Posting API</b> with Direct Post turned on.",
-           "Add the address below as a redirect URI, with the scopes <b>user.info.basic</b> and <b>video.publish</b>.", "Paste the Client key and Client secret here."],
-          "Until TikTok reviews your app, clips are posted as private: only the account owner sees them."]};
+          ["Create an app with platform <b>Desktop</b>, and add <b>Login Kit</b> and <b>Content Posting API</b> (turn on Direct Post).",
+           "Add the address below as a redirect URI, and the scopes <b>user.info.basic</b>, <b>video.upload</b> and <b>video.publish</b>.",
+           "While the app is in <b>Sandbox</b>, add your TikTok account under <b>Sandbox settings → Target users</b>, or TikTok won't let it sign in.",
+           "Paste the Client key and Client secret here."],
+          "Until TikTok reviews your app, clips go to your TikTok drafts: TikTok tells you in the app, and you post them with one tap."]};
       const card = (pf, name, logo, bg, desc) => {
         const accs = mine(pf), st = setup?.[pf], open = S.setupOpen === pf, g = GUIDE[pf];
         const act = (ok[pf] ? `<a class="btn sm primary" href="/oauth/${pf}/start">${ic("plus")}${accs.length ? "Add another" : "Connect"}</a>`
@@ -2206,7 +2285,11 @@ async function drawSettings() {
             <p class="sub">To let people connect ${name}, register this server once with <a href="${g[0]}" target="_blank" rel="noopener">${g[1]}</a>. It takes about five minutes.</p>
             <ol>${g[2].map(x => `<li>${x}</li>`).join("")}</ol>
             <div class="copyrow"><code>${esc(st.redirect)}</code><button class="btn sm" data-act="copytext" data-t="${esc(st.redirect)}">${ic("copy")}Copy</button></div>
-            ${!st.https && pf !== "youtube" ? `<p class="warnline">${name} only accepts https addresses. Put PeakCut on a domain with https (or a tunnel) and set PEAKCUT_PUBLIC_URL to it first.</p>` : ""}
+            ${!st.https && (pf === "instagram" || pf === "tiktok") ? (setup._tunnel.installed
+              ? `<p class="warnline">${name} only sends you back to an https address, and PeakCut on this computer has none. Make a temporary one: it only lets the sign-in come back here, nothing else. Then put the new address above into ${name} instead.</p>
+                 <div class="row"><button class="btn" data-act="tunnel">${ic("link")}Make an https address</button></div>`
+              : `<p class="warnline">${name} only sends you back to an https address, and PeakCut on this computer has none. Install Cloudflare's free tunnel program (in Terminal: <code>brew install cloudflared</code>), then reopen this page and press <b>Make an https address</b>.</p>`) : ""}
+            ${st.https && setup._tunnel.url && (pf === "instagram" || pf === "tiktok") ? `<p class="sub">This is a temporary address: it changes when PeakCut restarts. That only matters when you connect another account; connected accounts keep working.</p>` : ""}
             <div class="fields"><label class="f">${esc(st.id_label)}<input id="app_id" placeholder="${st.ready ? "Saved: " + esc(st.id_hint) + ". Paste a new one to replace it" : ""}" autocomplete="off" spellcheck="false"></label>
               <label class="f">${esc(st.secret_label)}<input id="app_secret" type="password" placeholder="${st.ready ? "Saved. Paste a new one to replace it" : ""}" autocomplete="off"></label></div>
             <p class="sub">${g[3]}</p>
@@ -2219,6 +2302,7 @@ async function drawSettings() {
           ${card("youtube", "YouTube", yt, "#FF0000", "Post clips to your channel as Shorts.")}
           ${card("instagram", "Instagram", ig, "linear-gradient(45deg,#F58529,#DD2A7B,#8134AF)", "Post clips as Reels. Needs a Creator or Business account.")}
           ${card("tiktok", "TikTok", tt, "#000", "Post clips straight to your TikTok.")}
+          ${card("facebook", "Facebook", fb, "#1877F2", "Post clips as Reels on your Facebook Page.")}
         </div></section>${admin ? await ytCookiesCard(yt) : ""}`;
     }
   } catch (e) { body.innerHTML = `<div class="set-load">${esc(e.message)}</div>`; }
@@ -2273,7 +2357,9 @@ function drawClipDlg(full) {
         <h3>Post it</h3>
         <div id="dposts" class="row" style="gap:4px"></div>
         ${S.accounts.length ? `<div class="row">${S.accounts.map(a => `<label class="ck"><input type="checkbox" data-pacc value="${esc(a.id)}">${esc(a.label)} · ${esc(a.name)}</label>`).join("")}</div>
-          <div class="row"><button class="btn primary" data-act="postnow">${ic("send")}Post now</button><button class="btn" data-act="postqueue">Add to queue</button></div>`
+          <div class="row"><button class="btn primary" data-act="postnow">${ic("send")}Post now</button><button class="btn" data-act="postqueue" title="The next free time, keeping this creator's gap between posts and daily limit">Next free slot</button></div>
+          <div class="row" style="align-items:flex-end"><label class="f" style="flex:1">Or post at a time you pick<input type="datetime-local" id="post_at" min="${localInput(Date.now() / 1000)}" value="${localInput(Date.now() / 1000 + 3600)}"></label>
+            <button class="btn" data-act="postat">${ic("clock")}Schedule</button></div>`
           : `<p class="help">No accounts connected yet. Connect one in Settings.</p>`}
         <div class="row" style="margin-top:auto;padding-top:8px;border-top:1px solid var(--line)">
           ${c.status === "done" ? `<a class="btn" href="${m}${esc(c.file)}?download=1">${ic("down")}Download</a>` : ""}
@@ -2397,6 +2483,20 @@ document.addEventListener("click", async e => {
       } finally { b.disabled = false; }
       return;
     }
+    if (a === "tunnel") {
+      b.disabled = true; b.textContent = "Starting…";
+      try { await send("/api/tunnel"); toast("Done. Copy the new address into the platform's redirect settings.", "ok"); await drawSettings(); }
+      finally { b.disabled = false; }
+      return;
+    }
+    if (a === "alsave") {
+      b.disabled = true;
+      try { await send("/api/settings", {alert_email: $("#al_email").value.trim()}, "PUT"); toast($("#al_email").value.trim() ? "Saved. Alerts go to that address." : "Saved. No alert emails.", "ok"); await drawSettings(); }
+      finally { b.disabled = false; }
+      return;
+    }
+    if (a === "altest") { b.disabled = true; try { await send("/api/alerts/email-test"); toast("Test email sent. Check your inbox (and spam).", "ok"); } finally { b.disabled = false; } return; }
+    if (a === "alnotify") { try { await Notification.requestPermission(); } catch {} return drawSettings(); }
     if (a === "aisave" || a === "aitest") {
       b.disabled = true;
       try {
@@ -2594,6 +2694,12 @@ document.addEventListener("click", async e => {
     if (a === "csave") return void await saveCreator();
     if (a === "cdiscard") { drawCreatorForm(); return toast("Changes discarded"); }
     if (a === "pause") { await send("/api/settings", {paused:!S.overview.paused}, "PUT"); return loadOverview(); }
+    if (a === "ptime") {
+      const at = await pickTime(Number(d.t));
+      if (at == null) return;
+      await send(`/api/posts/${d.id}/reschedule`, {at});
+      toast(`Moved to ${when(at)}`, "ok"); return loadOverview();
+    }
     if (a === "pcancel" || a === "pretry") { await api(`/api/posts/${d.id}/${a === "pcancel" ? "cancel" : "retry"}`, {method:"POST"}); return loadOverview(); }
     if (a === "ssave") { await saveSettings(); toast("Saved", "ok"); return drawSettings(); }
     if (a === "plansave") {
@@ -2620,13 +2726,15 @@ document.addEventListener("click", async e => {
         return toast("New post text written. Read it over: it is saved when you post.", "ok");
       } finally { b.disabled = false; b.textContent = was; }
     }
-    if (a === "postnow" || a === "postqueue") {
+    if (a === "postnow" || a === "postqueue" || a === "postat") {
       const accs = $$("#clipdlg [data-pacc]:checked").map(i => i.value);
       if (!accs.length) return toast("Tick at least one account first.", "bad");
+      const at = a === "postat" ? fromInput($("#post_at").value) : null;
+      if (a === "postat" && !(at > Date.now() / 1000 - 60)) return toast("Pick a date and time in the future.", "bad");
       if (a === "postnow" && !await ask("Post now?", `This clip goes to ${accs.length} account${accs.length > 1 ? "s" : ""} straight away.`, "Post now")) return;
       await send(`/api/jobs/${D.jid}/clips/${D.cid}/text`, postText(), "PUT");   // the text as it is in the boxes now
-      await send("/api/posts", {job:D.jid, clip:D.cid, accounts:accs, now:a === "postnow"});
-      toast(a === "postnow" ? "Posting now" : "Added to the queue", "ok"); return tick();
+      await send("/api/posts", {job:D.jid, clip:D.cid, accounts:accs, now:a === "postnow", ...(at ? {at} : {})});
+      toast(a === "postnow" ? "Posting now" : at ? `Scheduled for ${when(at)}` : "Added to the queue at the next free time", "ok"); return tick();
     }
   } catch (err) { b.disabled = false; toast(err.message, "bad"); }
 });

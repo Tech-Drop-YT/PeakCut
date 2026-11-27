@@ -21,18 +21,23 @@ from . import config, ctx
 
 _lock = threading.RLock()
 _states: dict = {}   # one-time values for the connect redirects: state -> (user id, when, platform)
+_verifiers: dict = {}   # state -> the PKCE secret of that sign-in, which TikTok asks for again with the code
 
 SECRET_KEYS = ("discord_webhook", "telegram_token")
 SETTING_DEFAULTS = {"discord_webhook": "", "telegram_token": "", "telegram_chat": "", "paused": False,
-                    "digest_hour": 8, "last_digest": "", "tour_done": False}
+                    "digest_hour": 8, "last_digest": "", "tour_done": False,
+                    "alert_email": ""}
 
 YT_SCOPES = "https://www.googleapis.com/auth/youtube.upload https://www.googleapis.com/auth/youtube.readonly"
 IG = "https://graph.instagram.com"
 IG_UPLOAD = "https://rupload.facebook.com/ig-api-upload/v21.0"
 IG_SCOPES = "instagram_business_basic,instagram_business_content_publish"
 TT = "https://open.tiktokapis.com/v2"
-TT_SCOPES = "user.info.basic,video.publish"
-PLATFORM_NAMES = {"youtube": "YouTube", "instagram": "Instagram", "tiktok": "TikTok"}
+TT_SCOPES = "user.info.basic,video.publish,video.upload"
+FB = "https://graph.facebook.com/v21.0"
+FB_UPLOAD = "https://rupload.facebook.com/video-upload/v21.0"
+FB_SCOPES = "pages_show_list,pages_read_engagement,pages_manage_posts"
+PLATFORM_NAMES = {"youtube": "YouTube", "instagram": "Instagram", "tiktok": "TikTok", "facebook": "Facebook"}
 
 
 def _dir() -> Path:
@@ -70,8 +75,9 @@ def _write(name, data):
 # name -> (what the platform calls the id, what it calls the secret, .env names for both)
 APPS = {"google": ("Client ID", "Client secret", "GOOGLE_CLIENT_ID", "GOOGLE_CLIENT_SECRET"),
         "instagram": ("Instagram app ID", "Instagram app secret", "PEAKCUT_IG_APP_ID", "PEAKCUT_IG_APP_SECRET"),
-        "tiktok": ("Client key", "Client secret", "PEAKCUT_TIKTOK_CLIENT_KEY", "PEAKCUT_TIKTOK_CLIENT_SECRET")}
-APP_FOR = {"youtube": "google", "instagram": "instagram", "tiktok": "tiktok"}
+        "tiktok": ("Client key", "Client secret", "PEAKCUT_TIKTOK_CLIENT_KEY", "PEAKCUT_TIKTOK_CLIENT_SECRET"),
+        "facebook": ("App ID", "App secret", "PEAKCUT_FB_APP_ID", "PEAKCUT_FB_APP_SECRET")}
+APP_FOR = {"youtube": "google", "instagram": "instagram", "tiktok": "tiktok", "facebook": "facebook"}
 _apps_seen = {"at": None, "data": {}}
 
 
@@ -110,17 +116,25 @@ def can_connect(platform: str) -> bool:
 
 
 def redirect_for(platform: str) -> str:
-    return f"{config.PUBLIC_URL}/oauth/{platform}/callback"
+    base = config.PUBLIC_URL
+    if platform in ("tiktok", "instagram") and not base.startswith("https://"):
+        from . import tunnel
+        base = tunnel.url() or base     # these two only send people back to https (see tunnel.py)
+    if platform == "facebook":
+        # Facebook takes a plain http address only for "localhost" (while the app is in development), not 127.0.0.1
+        base = base.replace("://127.0.0.1", "://localhost")
+    return f"{base}/oauth/{platform}/callback"
 
 
 def apps_public() -> dict:
     """For the setup panel: whether each app is set, never its secret."""
-    out = {}
+    from . import tunnel
+    out = {"_tunnel": {"installed": tunnel.available(), "url": tunnel.url()}}
     for platform, name in APP_FOR.items():
         cid, secret = app_keys(name)
         out[platform] = {"ready": bool(cid and secret), "id_label": APPS[name][0], "secret_label": APPS[name][1],
                          "id_hint": cid[:6] + "…" if len(cid) > 10 else cid, "redirect": redirect_for(platform),
-                         "https": config.PUBLIC_URL.startswith("https://"),
+                         "https": redirect_for(platform).startswith("https://") or platform in ("youtube", "facebook"),
                          "from_dashboard": bool((_apps_saved().get(name) or {}).get("id"))}
     return out
 
@@ -162,10 +176,12 @@ def _new_state(platform: str) -> str:
     return state
 
 
-def _take_state(state: str, platform: str):
+def _take_state(state: str, platform: str) -> str:
+    """Checks the sign-in is the one this person started. Returns its PKCE secret ("" when there is none)."""
     got = _states.pop(state or "", None)
     if not got or got[0] != ctx.uid() or got[2] != platform or time.time() - got[1] > 900:
         raise ValueError("This sign-in has expired. Press Connect again.")
+    return _verifiers.pop(state, "")
 
 
 def connect_url(platform: str) -> str:
@@ -180,19 +196,32 @@ def connect_url(platform: str) -> str:
         return "https://accounts.google.com/o/oauth2/v2/auth?" + urlencode({
             "client_id": cid, "redirect_uri": redirect, "response_type": "code", "scope": YT_SCOPES,
             "access_type": "offline", "prompt": "consent", "state": state})
+    if platform == "facebook":
+        return "https://www.facebook.com/v21.0/dialog/oauth?" + urlencode({
+            "client_id": cid, "redirect_uri": redirect, "response_type": "code", "scope": FB_SCOPES, "state": state})
     if platform == "instagram":
         return "https://www.instagram.com/oauth/authorize?" + urlencode({
             "client_id": cid, "redirect_uri": redirect, "response_type": "code", "scope": IG_SCOPES, "state": state})
+    # TikTok only signs anyone in with PKCE: a secret made here, whose fingerprint goes with the sign-in and the
+    # secret itself with the code afterwards, so a stolen code is no use to anyone else. TikTok wants the
+    # fingerprint as hex, not the base64 other services use.
+    verifier = secrets.token_urlsafe(48)[:64]
+    _verifiers[state] = verifier
+    for k in [k for k in list(_verifiers) if k not in _states]:
+        _verifiers.pop(k, None)
     return "https://www.tiktok.com/v2/auth/authorize/?" + urlencode({
-        "client_key": cid, "redirect_uri": redirect, "response_type": "code", "scope": TT_SCOPES, "state": state})
+        "client_key": cid, "redirect_uri": redirect, "response_type": "code", "scope": TT_SCOPES, "state": state,
+        "code_challenge": hashlib.sha256(verifier.encode()).hexdigest(), "code_challenge_method": "S256"})
 
 
 def connect_finish(platform: str, code: str, state: str) -> dict:
-    _take_state(state, platform)
+    verifier = _take_state(state, platform)
     code = (code or "").split("#")[0]           # Instagram adds "#_" to the code
     if not code:
         raise ValueError("The platform did not send a sign-in code. Try again.")
-    return {"youtube": _youtube_finish, "instagram": _instagram_finish, "tiktok": _tiktok_finish}[platform](code)
+    if platform == "tiktok":
+        return _tiktok_finish(code, verifier)
+    return {"youtube": _youtube_finish, "instagram": _instagram_finish, "facebook": _facebook_finish}[platform](code)
 
 
 # ------------------------------------------------------------------ links the platforms can fetch a clip from
@@ -256,6 +285,8 @@ def save_settings(patch: dict) -> dict:
                 v = max(0, min(23, int(v)))
             else:
                 v = str(v).strip()[:300]
+                if k == "alert_email" and v and not re.fullmatch(r"[^@\s,;<>]+@[^@\s,;<>]+\.[A-Za-z]{2,}", v):
+                    raise ValueError("That doesn't look like an email address.")
                 if k == "discord_webhook" and v and not v.startswith("https://discord.com/api/webhooks/"):
                     raise ValueError("That doesn't look like a Discord webhook link.")
                 if k in SECRET_KEYS and v == "":
@@ -481,11 +512,15 @@ def _tt_tokens(form: dict) -> dict:
                           headers={"Content-Type": "application/x-www-form-urlencoded"}, timeout=30), "TikTok sign-in")
 
 
-def _tiktok_finish(code: str) -> dict:
-    tok = _tt_tokens({"code": code, "grant_type": "authorization_code", "redirect_uri": redirect_for("tiktok")})
-    if "video.publish" not in str(tok.get("scope", "")):
+def _tiktok_finish(code: str, verifier: str = "") -> dict:
+    form = {"code": code, "grant_type": "authorization_code", "redirect_uri": redirect_for("tiktok")}
+    if verifier:
+        form["code_verifier"] = verifier
+    tok = _tt_tokens(form)
+    if not {"video.publish", "video.upload"} & set(str(tok.get("scope", "")).split(",")):
         raise ValueError("PeakCut needs permission to post videos. Connect again and allow posting.")
     acc = {"id": f"tt_{tok['open_id']}", "platform": "tiktok", "name": "TikTok account", "added": time.time(),
+           "scope": str(tok.get("scope", "")),
            "open_id": tok["open_id"], "access_token": tok["access_token"], "refresh_token": tok["refresh_token"],
            "expires": time.time() + int(tok.get("expires_in", 7200)) - 120}
     try:
@@ -530,28 +565,14 @@ def _tt_chunks(size: int) -> tuple:
     return 10_000_000, size // 10_000_000
 
 
-def tiktok_upload(acc, path: Path, caption: str, privacy: str = "public"):
-    info = _tiktok_creator(acc)
-    options = info.get("privacy_level_options") or ["SELF_ONLY"]
-    level = next((p for p in TT_PRIVACY.get(privacy, ["SELF_ONLY"]) if p in options), "SELF_ONLY" if "SELF_ONLY" in options else options[0])
-    size = path.stat().st_size
-    chunk, count = _tt_chunks(size)
+class _Unaudited(Exception):
+    pass
 
-    def init(lv):
-        return _tt_post(acc, "/post/publish/video/init/", {
-            "post_info": {"title": caption[:2200], "privacy_level": lv, "disable_duet": False, "disable_comment": False,
-                          "disable_stitch": False, "video_cover_timestamp_ms": 1000},
-            "source_info": {"source": "FILE_UPLOAD", "video_size": size, "chunk_size": chunk, "total_chunk_count": count}},
-            "Starting the TikTok post")
-    note = ""
-    try:
-        box = init(level)
-    except RuntimeError as e:
-        # A TikTok app that has not passed TikTok's review can only post privately: post privately, and say so.
-        if "unaudited" not in str(getattr(e, "code", "")) or level == "SELF_ONLY" or "SELF_ONLY" not in options:
-            raise
-        level, note = "SELF_ONLY", "Posted as private: this server's TikTok app hasn't passed TikTok's review yet."
-        box = init(level)
+
+TT_DRAFTS = "Clips go to your TikTok drafts (open TikTok to post them) until this server's TikTok app is reviewed"
+
+
+def _tt_send(box, path: Path, size: int, chunk: int, count: int):
     with path.open("rb") as f:
         for n in range(count):
             first = n * chunk
@@ -561,6 +582,65 @@ def tiktok_upload(acc, path: Path, caption: str, privacy: str = "public"):
                 "Content-Type": "video/mp4", "Content-Length": str(len(part)), "Content-Range": f"bytes {first}-{last}/{size}"})
             if r.status_code not in (200, 201, 206):
                 raise RuntimeError(f"Uploading to TikTok failed ({r.status_code}): {r.text[:200]}")
+
+
+def _tiktok_draft(acc, path: Path, size: int, chunk: int, count: int):
+    """The clip goes to the account's TikTok inbox as a draft. TikTok tells its owner in the app, where they add
+    the caption (it is copied to the clip's text in PeakCut) and post it, publicly if they like."""
+    box = _tt_post(acc, "/post/publish/inbox/video/init/", {
+        "source_info": {"source": "FILE_UPLOAD", "video_size": size, "chunk_size": chunk, "total_chunk_count": count}},
+        "Sending the clip to TikTok drafts")
+    _tt_send(box, path, size, chunk, count)
+    for _ in range(120):
+        st = _tt_post(acc, "/post/publish/status/fetch/", {"publish_id": box["publish_id"]}, "Checking the TikTok draft")
+        if st.get("status") in ("SEND_TO_USER_INBOX", "PUBLISH_COMPLETE"):
+            if acc.get("detail") != TT_DRAFTS:
+                acc["detail"] = TT_DRAFTS
+                _put(acc)
+            return box["publish_id"], ""
+        if st.get("status") == "FAILED":
+            raise RuntimeError(f"TikTok did not take the video: {st.get('fail_reason') or 'no reason given'}")
+        time.sleep(5)
+    raise RuntimeError("TikTok took too long to take the video.")
+
+
+def tiktok_upload(acc, path: Path, caption: str, privacy: str = "public"):
+    size = path.stat().st_size
+    chunk, count = _tt_chunks(size)
+    try:
+        info = _tiktok_creator(acc)
+    except Exception:  # noqa: BLE001 - an account that only allowed drafts cannot read this: send a draft
+        if "video.upload" in acc.get("scope", ""):
+            return _tiktok_draft(acc, path, size, chunk, count)
+        raise
+    options = info.get("privacy_level_options") or ["SELF_ONLY"]
+    level = next((p for p in TT_PRIVACY.get(privacy, ["SELF_ONLY"]) if p in options), "SELF_ONLY" if "SELF_ONLY" in options else options[0])
+
+    def init(lv):
+        return _tt_post(acc, "/post/publish/video/init/", {
+            "post_info": {"title": caption[:2200], "privacy_level": lv, "disable_duet": False, "disable_comment": False,
+                          "disable_stitch": False, "video_cover_timestamp_ms": 1000},
+            "source_info": {"source": "FILE_UPLOAD", "video_size": size, "chunk_size": chunk, "total_chunk_count": count}},
+            "Starting the TikTok post")
+    note = ""
+    can_draft = "video.upload" in acc.get("scope", "")
+    try:
+        if "video.publish" not in acc.get("scope", "video.publish"):
+            raise _Unaudited()
+        box = init(level)
+    except (RuntimeError, _Unaudited) as e:
+        # A TikTok app that has not passed TikTok's review can only post privately. Better: send the clip to the
+        # account's TikTok drafts, where its owner posts it publicly with one tap. Without that permission it is
+        # posted privately, and that is said.
+        if not isinstance(e, _Unaudited) and ("unaudited" not in str(getattr(e, "code", "")) or level == "SELF_ONLY"):
+            raise
+        if can_draft:
+            return _tiktok_draft(acc, path, size, chunk, count)
+        if "SELF_ONLY" not in options:
+            raise
+        level, note = "SELF_ONLY", "Posted as private: this server's TikTok app hasn't passed TikTok's review yet."
+        box = init(level)
+    _tt_send(box, path, size, chunk, count)
     for _ in range(120):
         st = _tt_post(acc, "/post/publish/status/fetch/", {"publish_id": box["publish_id"]}, "Checking the TikTok post")
         if st.get("status") == "PUBLISH_COMPLETE":
@@ -577,3 +657,65 @@ def tiktok_upload(acc, path: Path, caption: str, privacy: str = "public"):
         acc["detail"] = "Posts are private until this server's TikTok app is reviewed"
         _put(acc)
     return str(ids[0]) if ids else box["publish_id"], url
+
+
+# ------------------------------------------------------------------ Facebook Pages
+def _fb(r, what):
+    if r.status_code >= 400:
+        try:
+            msg = r.json().get("error", {}).get("message", "")
+        except ValueError:
+            msg = r.text[:200]
+        raise RuntimeError(f"{what} failed: {msg or r.status_code}")
+    return r.json()
+
+
+def _facebook_finish(code: str) -> dict:
+    """Signing in gives a token for the person; each Page they run has its own token, which is what posts.
+    Every Page they chose becomes one account here. Page tokens made from a long-lived sign-in do not expire."""
+    cid, secret = app_keys("facebook")
+    short = _fb(httpx.get(f"{FB}/oauth/access_token", params={"client_id": cid, "client_secret": secret,
+                                                             "redirect_uri": redirect_for("facebook"), "code": code},
+                          timeout=30), "Facebook sign-in")
+    long = _fb(httpx.get(f"{FB}/oauth/access_token", params={"grant_type": "fb_exchange_token", "client_id": cid,
+                                                            "client_secret": secret, "fb_exchange_token": short["access_token"]},
+                         timeout=30), "Keeping the Facebook sign-in")
+    pages = _fb(httpx.get(f"{FB}/me/accounts", params={"fields": "id,name,access_token,tasks", "limit": 100,
+                                                      "access_token": long["access_token"]}, timeout=30),
+                "Reading your Facebook Pages").get("data") or []
+    pages = [pg for pg in pages if pg.get("access_token")]
+    if not pages:
+        raise ValueError("No Facebook Page came back. Connect again and tick the Page you want PeakCut to post to "
+                         "(you must be an admin of it).")
+    made = []
+    for pg in pages:
+        acc = {"id": f"fb_{pg['id']}", "platform": "facebook", "name": pg["name"], "added": time.time(),
+               "page_id": str(pg["id"]), "token": pg["access_token"], "detail": "Facebook Page"}
+        _put(acc)
+        made.append(acc)
+    return made[0] if len(made) == 1 else {**made[0], "name": ", ".join(a["name"] for a in made)}
+
+
+def facebook_upload(acc, path: Path, caption: str):
+    """A Reel on the Page: start, send the file, then publish it with its text."""
+    token, page = acc["token"], acc["page_id"]
+    box = _fb(httpx.post(f"{FB}/{page}/video_reels", data={"upload_phase": "start", "access_token": token}, timeout=60),
+              "Starting the Facebook post")
+    vid = box["video_id"]
+    with path.open("rb") as f:
+        r = httpx.post(box.get("upload_url") or f"{FB_UPLOAD}/{vid}", content=f.read(), timeout=900,
+                       headers={"Authorization": f"OAuth {token}", "offset": "0", "file_size": str(path.stat().st_size)})
+    if r.status_code >= 400:
+        raise RuntimeError(f"Uploading to Facebook failed ({r.status_code}): {r.text[:200]}")
+    _fb(httpx.post(f"{FB}/{page}/video_reels", data={"upload_phase": "finish", "video_id": vid, "video_state": "PUBLISHED",
+                                                    "description": caption[:2200], "access_token": token}, timeout=60),
+        "Publishing on Facebook")
+    for _ in range(90):
+        st = _fb(httpx.get(f"{FB}/{vid}", params={"fields": "status", "access_token": token}, timeout=30),
+                 "Checking the Facebook post").get("status") or {}
+        if st.get("video_status") in ("ready", "published") or (st.get("publishing_phase") or {}).get("status") == "complete":
+            break
+        if st.get("video_status") == "error":
+            raise RuntimeError("Facebook could not process the video.")
+        time.sleep(6)
+    return vid, f"https://www.facebook.com/reel/{vid}"

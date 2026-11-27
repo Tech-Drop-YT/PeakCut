@@ -24,7 +24,7 @@ from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, Redirect
 from . import admin as admins
 from . import account, load
 from . import (accounts, ai, alerts, auth, brain, config, creators, ctx, db, jobs, live, media, posting,
-               profiles, render, safe, transcribe, usage)
+               mailer, profiles, render, safe, transcribe, tunnel, usage)
 
 from . import tools as _tools  # noqa: E402
 
@@ -74,6 +74,7 @@ def _startup():
     jobs.start()
     live.start()
     posting.start()
+    jobs.resume_text_fill()          # post text the AI could not write when the clip was made
     from . import updates
     updates.start()                  # looks for a newer PeakCut every minute, in the background
 
@@ -96,6 +97,16 @@ class Gate:
             no_keep = {"Cache-Control": "private, no-store"}      # never kept by a browser or CDN
             resp = RedirectResponse(redirect, 303, headers=no_keep) if redirect else JSONResponse({"detail": msg}, status, headers=no_keep)
             await resp(scope, receive, send)
+
+        # The temporary https address (tunnel.py) is only for coming back from a TikTok or Instagram sign-in. That
+        # one page is forwarded to PeakCut's own address; everything else asked of it is refused, so the tunnel is
+        # never a way into PeakCut from the internet.
+        th = tunnel.host()
+        if th and (req.headers.get("host") or "").split(":")[0].lower() == th:
+            if method == "GET" and re.fullmatch(r"/oauth/(tiktok|instagram)/callback", path):
+                q = scope.get("query_string", b"").decode("latin-1")
+                return await deny(303, "", redirect=f"{config.PUBLIC_URL}{path}" + (f"?{q}" if q else ""))
+            return await deny(404, "Not Found")
 
         if method not in ("GET", "HEAD", "OPTIONS"):
             if not _from_here(req):
@@ -1022,6 +1033,7 @@ def clip_text(jid: str, cid: str, body: dict = Body(...)):
         jobs.save_post_text(job, clip, body)
     except (ValueError, TypeError) as e:
         raise HTTPException(400, str(e))
+    clip.pop("text_pending", None)      # the person's own text: never written over in the background
     return jobs.public(job)
 
 
@@ -1515,7 +1527,7 @@ def overview():
 
 @app.get("/api/settings")
 def get_settings():
-    return accounts.public_settings()
+    return {**accounts.public_settings(), "mail_ready": mailer.ready()}
 
 
 @app.put("/api/settings")
@@ -1524,7 +1536,23 @@ def put_settings(body: dict = Body(...)):
         accounts.save_settings(body)
     except (ValueError, TypeError) as e:
         raise HTTPException(400, str(e))
-    return accounts.public_settings()
+    return {**accounts.public_settings(), "mail_ready": mailer.ready()}
+
+
+@app.post("/api/alerts/email-test")
+def test_alert_email():
+    if not accounts.settings().get("alert_email"):
+        raise HTTPException(400, "Save the email address first.")
+    if not mailer.ready():
+        raise HTTPException(400, "Email isn't set up on this computer yet. Fill in the PEAKCUT_SMTP settings in the "
+                                 ".env file (see .env.example), then restart PeakCut.")
+    try:
+        auth.throttle("alertmail:" + ctx.uid(), 5, 600)
+    except auth.AuthError as e:
+        raise HTTPException(429, str(e))
+    alerts.email("PeakCut test email", "Alert emails are working",
+                 "This is how PeakCut tells you about new clips from a live stream, and when the stream has ended.")
+    return {"ok": True}
 
 
 @app.get("/api/accounts")
@@ -1646,6 +1674,17 @@ def apps_get(request: Request):
     return accounts.apps_public()
 
 
+@app.post("/api/tunnel")
+def tunnel_start(request: Request):
+    """Start the temporary https address for coming back from a TikTok or Instagram sign-in."""
+    _admin(request)
+    try:
+        tunnel.start()
+    except RuntimeError as e:
+        raise HTTPException(400, str(e))
+    return accounts.apps_public()
+
+
 @app.put("/api/apps")
 def apps_put(request: Request, body: dict = Body(...)):
     _admin(request)
@@ -1689,10 +1728,23 @@ def add_posts(body: dict = Body(...)):
     clip = next((c for c in job["clips"] if c["id"] == body.get("clip")), None) if job else None
     if not clip or clip.get("status") != "done":
         raise HTTPException(404, "That clip is not ready")
-    made = posting.enqueue(job, clip, [str(a) for a in body.get("accounts", [])][:20], now=bool(body.get("now")))
+    try:
+        made = posting.enqueue(job, clip, [str(a) for a in body.get("accounts", [])][:20], now=bool(body.get("now")),
+                               at=body.get("at"))
+    except ValueError as e:
+        raise HTTPException(400, str(e))
     if not made:
         raise HTTPException(400, "Nothing was queued. Pick at least one account this clip has not already gone to.")
     return {"queued": len(made)}
+
+
+@app.post("/api/posts/{pid}/reschedule")
+def post_reschedule(pid: str, body: dict = Body(...)):
+    try:
+        posting.reschedule(pid, body.get("at"))
+    except ValueError as e:
+        raise HTTPException(400, str(e))
+    return {"ok": True}
 
 
 @app.post("/api/posts/{pid}/{action}")

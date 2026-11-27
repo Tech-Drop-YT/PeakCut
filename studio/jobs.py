@@ -1,11 +1,13 @@
 """Job pipeline: get video -> audio -> transcript -> AI picks -> rendered clips. One heavy task at a time."""
 import collections
 import json
+import tempfile
 import os
 import math
 import queue
 import re
 import shutil
+import subprocess
 import threading
 import time
 import traceback
@@ -110,7 +112,8 @@ on_clip_ready: list = []   # callbacks (job, clip), run once when a clip first f
 
 DEFAULTS = {"max_clips": 6, "min_len": 15, "max_len": 60, "style": "bounce", "layout": "blur", "quality": 720,
             "range_start": None, "range_end": None, "captions": True, "hook_text": "", "description_text": "",
-            "lang": "en"}   # lang: the language spoken
+            "lang": "en",   # lang: the language spoken
+            "caption_lang": "auto"}   # the language the captions are written in (see caption_lang)
 
 
 LIMITS = {"max_clips": (1, 20), "min_len": (5, 120), "max_len": (10, 180), "quality": (360, 1080)}
@@ -139,6 +142,8 @@ def clean_options(options) -> dict:
             v = v if v in render.LAYOUTS else DEFAULTS["layout"]
         elif k == "lang":
             v = v if fetch_model.known(v) else DEFAULTS["lang"]
+        elif k == "caption_lang":
+            v = v if v in creators.CAPTION_LANGS else "auto"
         else:                                    # range_start, range_end: seconds into the video
             v = float(v)
             if not math.isfinite(v) or v < 0:
@@ -315,7 +320,7 @@ def create(source: dict, options: dict, enqueue=True, creator=None, kind="video"
     c = creators.get(creator) if creator else None
     if c:
         d = creators.root(c["id"]) / ("live" if kind == "live" else "videos") / jid
-        base = {**DEFAULTS, **{k: c[k] for k in ("max_clips", "min_len", "max_len", "style", "layout", "captions", "lang") if k in c},
+        base = {**DEFAULTS, **{k: c[k] for k in ("max_clips", "min_len", "max_len", "style", "layout", "captions", "lang", "caption_lang") if k in c},
                 "hook_text": creators.clean_hook(c.get("hook_text")),
                 "description_text": creators.clean_description(c.get("description_text"))}
     else:
@@ -434,6 +439,70 @@ def save_post_text(job, clip, changes: dict):
         pass
 
 
+FILL_WAITS = (30, 120, 300, 900, 1800, 3600)   # seconds before each try at writing a clip's missing post text
+_filling: set = set()
+
+
+def fill_text_later(job, clip):
+    """A clip made while the AI did not answer has a stand-in title ("Loud moment") and no description. Its real
+    title, description and hashtags are written in the background as soon as the AI answers again, trying a few
+    times over about two hours. Nothing is changed once the person has edited the text themselves."""
+    key = (job["id"], clip["id"])
+    if key in _filling or not clip.get("text_pending"):
+        return
+    _filling.add(key)
+
+    def work():
+        try:
+            for wait in FILL_WAITS:
+                time.sleep(wait)
+                if not clip.get("text_pending") or clip.get("status") != "done":
+                    return
+                try:
+                    usage.set_context(job.get("creator"), job.get("title") or "")
+                    got = brain.post_text(spoken_in(job, clip) or clip.get("hook") or "", job.get("title") or "",
+                                          job.get("uploader") or "", game=job.get("game") or None)
+                except ValueError:          # too few words to write about: the stand-in stays
+                    clip.pop("text_pending", None)
+                    save(job)
+                    return
+                except Exception:  # noqa: BLE001 - the AI is still busy: try again later
+                    continue
+                if not clip.get("text_pending"):
+                    return
+                clip.pop("text_pending", None)
+                save_post_text(job, clip, got)
+                creators.log(job.get("creator"), f"Post text written: {got.get('title') or clip['id']}")
+                ctx.bump()
+                return
+        finally:
+            _filling.discard(key)
+
+    threading.Thread(target=ctx.bind(work), daemon=True).start()
+
+
+def resume_text_fill():
+    """After a restart: clips still waiting for their post text, and clips made earlier with the stand-in title."""
+    from . import auth
+    for uid in auth.user_ids():
+        with ctx.as_user(uid):
+            for j in list(_by_user.get(uid, {}).values()):
+                for c in j.get("clips", []):
+                    if c.get("status") == "done" and (c.get("text_pending") or c.get("title") == "Loud moment"):
+                        c["text_pending"] = True
+                        fill_text_later(j, c)
+
+
+def _text_check(job, clip):
+    if clip.get("title") == "Loud moment":      # picked before this mark existed: the stand-in title gives it away
+        clip["text_pending"] = True
+    if clip.get("text_pending"):
+        fill_text_later(job, clip)
+
+
+on_clip_ready.append(_text_check)
+
+
 def spoken_in(job, clip) -> str:
     """What is said during a clip, from the video's transcript."""
     try:
@@ -451,6 +520,42 @@ def _f(v):
         return -1.0
 
 
+FACECAM_TRIES = 6    # clips of one video or stream the webcam is looked for in, before it is taken that there is none
+
+
+def _clip_facecam(job, clip, src, off):
+    """The gameplay layout needs to know where the streamer's webcam is.
+
+    Looking once over a whole video misses it easily: an intro, a menu or a "be right back" screen has no
+    webcam, and a streamer who stepped away leaves an empty chair. So when it was not found yet, it is
+    looked for again in each clip's own part of the video, until it is found or a few clips had none.
+    Once found, every later clip of the same video or stream uses the same place."""
+    if clip.get("layout") != "gameplay" or clip.get("facecam"):
+        return
+    if job.get("facecam"):
+        clip["facecam"] = job["facecam"]
+        return
+    tries = int(job.get("facecam_tries") or 0)
+    if tries >= FACECAM_TRIES:
+        return
+    job["facecam_tries"] = tries + 1
+    piece, tmp = src, None
+    try:
+        if not clip.get("src"):     # the whole video: only this clip's part is looked at
+            tmp = Path(tempfile.mkdtemp(prefix="pkf")) / "part.mp4"
+            media.run(["ffmpeg", "-y", "-v", "error", "-ss", f"{max(0.0, clip['start'] - off):.2f}", "-i", str(src),
+                       "-t", f"{max(5.0, clip['end'] - clip['start']):.2f}", "-an", "-c", "copy", str(tmp)])
+            piece = tmp
+        box = facecam.detect(piece, ask=brain.look_for_facecam)
+    except Exception:  # noqa: BLE001 - a missing webcam is not a failure: the game fills the screen
+        box = None
+    finally:
+        if tmp:
+            shutil.rmtree(tmp.parent, ignore_errors=True)
+    if box and box.get("conf") == "high":
+        job["facecam"] = clip["facecam"] = [box["x"], box["y"], box["w"], box["h"]]
+
+
 def render_one(job, clip, words):
     d = Path(job["dir"])
     clip["status"] = "rendering"
@@ -462,8 +567,9 @@ def render_one(job, clip, words):
         src = Path(clip["src"]) if clip.get("src") else Path(job["source_path"])
         if not clip.get("src"):
             clip["end"] = min(clip["end"], job["duration"])
+        _clip_facecam(job, clip, src, off)
         local = dict(clip, start=clip["start"] - off, end=clip["end"] - off, hook=roman.to_roman(clip.get("hook") or ""))
-        near = _caption_words(job, clip, words, off) if clip.get("captions", True) else []
+        near = _caption_words(job, clip, words, off, src) if clip.get("captions", True) else []
         out = render.render_clip(src, d / "clips", clip["id"], local, near, job["width"], job["height"])
         clip.update(out, status="done", version=clip.get("version", 0) + 1, error=None)
         post = {k: clip[k] for k in ("title", "description", "hashtags", "hook", "start", "end", "score")}
@@ -483,22 +589,64 @@ def render_one(job, clip, words):
     save(job)
 
 
-def _caption_words(job, clip, words, off):
-    span = [round(clip["start"], 2), round(clip["end"], 2), "en2"]      # "en2": captions made always-English
+def caption_lang(job) -> str:
+    """Which language the captions are written in: chosen for the video, else the creator's choice, else "auto"."""
+    v = (job.get("options") or {}).get("caption_lang") or (creators.get(job.get("creator")) or {}).get("caption_lang")
+    return v if v in creators.CAPTION_LANGS else "auto"
+
+
+def _caption_words(job, clip, words, off, src=None):
+    mode = caption_lang(job)
+    # "en2": captions made always-English (auto). A change of caption language makes them again.
+    span = [round(clip["start"], 2), round(clip["end"], 2), "en2" if mode == "auto" else mode]
     if clip.get("fixed_for") == span and clip.get("fixed_words") and not any(
             roman.needs_roman(w.get("w", "")) for w in clip["fixed_words"]):
         raw = clip["fixed_words"]          # already tidied for this exact span: no second AI call
     else:
         raw = [w for w in words if clip["start"] - 1 <= w["s"] <= clip["end"] + 1]
+        lang = job.get("lang") or ""
         try:
             usage.set_context(job.get("creator"), job.get("title") or "")
-            raw = brain.english_captions(raw, job.get("lang") or "", job.get("title") or "",
-                                         youtube_english=lambda: _english_part(job, clip))
+            if mode == "roman":
+                raw = _roman_captions(job, clip, raw, lang, src, off)
+            elif mode == "en" and lang.lower().startswith(("hi", "ur")):
+                raw = roman.words(brain.translate_caption_words(raw, lang, job.get("title") or ""))
+            else:
+                raw = brain.english_captions(raw, lang, job.get("title") or "",
+                                             youtube_english=lambda: _english_part(job, clip))
             clip.update(fixed_words=raw, fixed_for=span)
         except Exception:  # noqa: BLE001 - captions still render with the words as heard
             pass
     # the last word on it: whatever was said, nothing is drawn in Hindi or Urdu script
     return [dict(w, s=w["s"] - off, e=w["e"] - off) for w in roman.words(raw)]
+
+
+def _roman_captions(job, clip, raw, lang, src, off):
+    """Captions in Roman Urdu (Hinglish). When the words came in Hindi or Urdu (YouTube's own transcript), they
+    are the same words spelled in Roman letters. When they did not (a live stream, or a video with no Hindi or
+    Urdu transcript, heard by the English speech model, which turns Urdu into English-sounding nonsense), the
+    AI listens to the clip's own sound and writes down what is said, in Roman Urdu."""
+    if lang.lower().startswith(("hi", "ur")) or any(roman.needs_roman(w["w"]) for w in raw):
+        return brain.fix_caption_words(raw, job.get("title") or "", "ur")
+    if src:
+        try:
+            heard = brain.roman_from_audio(_clip_audio(src, clip["start"] - off, clip["end"] - off),
+                                           clip["start"], job.get("title") or "")
+            if heard:
+                return heard
+        except Exception:  # noqa: BLE001 - no listening AI: the words as heard, tidied
+            traceback.print_exc()
+    return brain.fix_caption_words(raw, job.get("title") or "", "ur")
+
+
+def _clip_audio(src, start, end) -> bytes:
+    """A clip's sound, small: one channel, speech quality, as MP3."""
+    out = subprocess.run(["ffmpeg", "-v", "error", "-ss", f"{max(0.0, start):.2f}", "-i", str(src), "-t", f"{max(1.0, end - start):.2f}",
+                          "-vn", "-ac", "1", "-ar", "16000", "-c:a", "libmp3lame", "-b:a", "48k", "-f", "mp3", "-"],
+                         capture_output=True, timeout=300)
+    if out.returncode != 0 or len(out.stdout) < 1000:
+        raise RuntimeError("Could not take the clip's sound.")
+    return out.stdout
 
 
 CLIP_MINUTES = float(config.env("PEAKCUT_CLIP_MINUTES", "15"))     # the longest one clip may take to make

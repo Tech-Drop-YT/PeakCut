@@ -281,11 +281,11 @@ def _finish(path: str | Path, found: dict, w: int, h: int, still: np.ndarray) ->
             "corner": _corner(x0, y0, x1, y1, w, h), "score": found.get("score", 0.0), "conf": conf}
 
 
-def _frame_jpeg(path: str | Path, width: int = 768) -> bytes:
-    """One frame of the stream, small, as a JPEG: what a model is shown."""
+def _frame_jpeg(path: str | Path, width: int = 768, at: float = 0.5) -> bytes:
+    """One frame of the stream, small, as a JPEG: what a model is shown. `at` is how far into the video."""
     try:
         return subprocess.run(
-            ["ffmpeg", "-v", "error", "-ss", f"{max(0.0, _duration(path) / 2.0):.1f}", "-i", str(path),
+            ["ffmpeg", "-v", "error", "-ss", f"{max(0.0, _duration(path) * at):.1f}", "-i", str(path),
              "-frames:v", "1", "-vf", f"scale={width}:-2", "-pix_fmt", "yuvj420p", "-q:v", "4",
              "-f", "image2pipe", "-vcodec", "mjpeg", "-"],
             capture_output=True, timeout=120).stdout or b""
@@ -293,9 +293,9 @@ def _frame_jpeg(path: str | Path, width: int = 768) -> bytes:
         return b""
 
 
-def _asked(path: str | Path, ask):
+def _asked(path: str | Path, ask, at: float = 0.5):
     """One frame to the model: (did it look, its box as parts of the frame or None)."""
-    jpeg = _frame_jpeg(path)
+    jpeg = _frame_jpeg(path, at=at)
     if not jpeg:
         return False, None
     try:
@@ -357,11 +357,106 @@ def detect(path: str | Path, ask=None) -> dict | None:
         # exactly where the lines are. So it picks which of the measured boxes it is, and only if it
         # matches none of them is its own box measured and used.
         match = max(found, key=lambda c: _overlap(c, hinted)) if found else None
+        lined = _on_lines(path, hinted, frames, w, h, still, light)
         if match and _overlap(match, hinted) >= MATCH:
-            return _finish(path, match, w, h, still)
+            measured = _finish(path, match, w, h, still)
+            # a box found with no help can be one part of the webcam picture (a poster on the wall behind
+            # the streamer has straight lines too): the one that fits what the model saw better is used
+            if measured and lined and _fits(lined, hinted, w, h) > _fits(measured, hinted, w, h):
+                return lined
+            if measured:
+                return measured
+        if lined:
+            return lined
         seen = _seen(path, hinted, w, h, still, light)
         if seen:
             return seen
+        cut = _cutout(path, ask, hinted, w, h)
+        if cut:
+            return cut
     if not found:
         return None
     return _finish(path, found[0], w, h, still)
+
+
+AGREE = 0.45      # how much two of the model's boxes, on frames far apart, must cover each other to be one place
+PAD = 0.10        # room added around a cut-out streamer, as a part of the box, so the head is not clipped
+
+
+def _cutout(path: str | Path, ask, hinted, w: int, h: int) -> dict | None:
+    """A streamer with no box around them: cut out of a green screen and laid straight over the game.
+
+    There is no border to measure and the game moves behind them, so the measuring cannot see them at all.
+    The model can. Its box is believed when it points at the same place on a second frame, far from the
+    first: a person sits in one place for the whole stream, a game character does not."""
+    looked, again = _asked(path, ask, at=0.15)
+    if not looked or not again:
+        return None
+    a = {"x": hinted[0] * W, "y": hinted[1] * H, "x1": (hinted[0] + hinted[2]) * W, "y1": (hinted[1] + hinted[3]) * H}
+    if _overlap(a, again) < AGREE:
+        return None
+    x0, y0 = min(hinted[0], again[0]), min(hinted[1], again[1])
+    x1 = max(hinted[0] + hinted[2], again[0] + again[2])
+    y1 = max(hinted[1] + hinted[3], again[1] + again[3])
+    px, py = (x1 - x0) * PAD, (y1 - y0) * PAD
+    x0, y0, x1, y1 = max(0.0, x0 - px), max(0.0, y0 - py), min(1.0, x1 + px), min(1.0, y1 + py)
+    if x1 - x0 < MIN_SIZE * 0.8 or y1 - y0 < MIN_SIZE * 0.8 or x1 - x0 > MAX_SIZE or y1 - y0 > 0.85:
+        return None
+    x0, y0, x1, y1 = x0 * w, y0 * h, x1 * w, y1 * h
+    return {"x": int(round(x0)), "y": int(round(y0)), "w": int(round(x1 - x0)), "h": int(round(y1 - y0)),
+            "corner": _corner(x0, y0, x1, y1, w, h), "score": 0.0, "conf": "high", "cutout": True}
+
+
+NEAR = 0.10       # how far a side of the model's box may be from the border it means, as a part of the frame
+FAINT = 1.5       # a border the model points at may be fainter than one found with no help (EDGE)
+
+
+def _pair(profile, start, size, extent):
+    """The two borders (first, last) along one direction that best fit a box the model saw from `start`, `size`
+    long. The model is often a few percent out, but it gets the size about right; and a webcam has things
+    with straight lines inside it (a shelf, a poster). So the pair is chosen by how well its size fits, then
+    by how close it is, then by how strong its lines are. The frame's own edge counts as a line."""
+    med = float(np.median(profile)) or 1.0
+    reach = NEAR * extent
+    lines = [(0, 3.0), (extent, 3.0)] + [(i + 1, float(profile[i] / med)) for i in range(1, len(profile) - 1)
+                                         if profile[i] >= profile[i - 1] and profile[i] > profile[i + 1]
+                                         and profile[i] > FAINT * med]
+    firsts = [l for l in lines if abs(l[0] - start) <= reach]
+    lasts = [l for l in lines if abs(l[0] - (start + size)) <= reach]
+    best, cost = None, None
+    for a, sa in firsts:
+        for b, sb in lasts:
+            if b - a < 0.5 * size or b - a > 1.6 * size:
+                continue
+            c = abs((b - a) - size) / size + 0.5 * abs((a + b) / 2 - (start + size / 2)) / size - 0.05 * min(6.0, sa + sb)
+            if cost is None or c < cost:
+                best, cost = (float(a), float(b)), c
+    return best
+
+
+def _on_lines(path, hinted, frames, w: int, h: int, still, light) -> dict | None:
+    """The model's box, moved onto the steady borders measured over many frames.
+
+    One frame has many strong lines in it (a counter, a door), so the strongest line near the model's guess
+    is easily the wrong one. A webcam's border is in the same place in every frame, which is what these are."""
+    fx, fy, fw, fh = hinted
+    vx, hy = _profiles(frames)
+    xs, ys = _pair(vx, fx * W, fw * W, W), _pair(hy, fy * H, fh * H, H)
+    if not xs or not ys:
+        return None
+    a = {"x": xs[0], "y": ys[0], "x1": xs[1], "y1": ys[1]}
+    if _overlap(a, hinted) < MATCH * 0.8:
+        return None
+    # The model has said a person is there: the picture inside only has to be no busier than the game.
+    if _plausible(xs[0], ys[0], xs[1], ys[1], still, light, float(np.median(still)) / STILL_FRAC, share=1.0) is None:
+        return None
+    box = _finish(path, {**a, "score": 0.0}, w, h, still)
+    if box:
+        box["conf"] = "high"
+    return box
+
+
+def _fits(box, hinted, w: int, h: int) -> float:
+    """How well a box in source pixels covers the model's box."""
+    return _overlap({"x": box["x"] * W / w, "y": box["y"] * H / h, "x1": (box["x"] + box["w"]) * W / w,
+                     "y1": (box["y"] + box["h"]) * H / h}, hinted)

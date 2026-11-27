@@ -233,7 +233,8 @@ VERIFY_EMAIL = env("PEAKCUT_VERIFY_EMAIL", "0") == "1"
 
 
 def smtp_password() -> str:
-    return _secret("PEAKCUT_SMTP_PASSWORD", "PEAKCUT_SMTP_PASSWORD_FILE", r"\S{4,}")
+    # The whole first line, spaces taken out: Google shows its app passwords as "abcd efgh ijkl mnop"
+    return "".join(_secret("PEAKCUT_SMTP_PASSWORD", "PEAKCUT_SMTP_PASSWORD_FILE", r"\S[^\r\n]*").split())
 
 
 # ---------------------------------------------------------------- Google (sign in with Google, and connecting YouTube)

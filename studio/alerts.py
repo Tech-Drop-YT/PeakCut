@@ -77,3 +77,14 @@ def keep_awake_loop(is_busy):
             ctypes.windll.kernel32.SetThreadExecutionState(ES_CONTINUOUS | (ES_SYSTEM_REQUIRED if want else 0))
             state = want
         time.sleep(30)
+
+
+def email(subject: str, title: str, intro: str, link: str = "", button: str = "Open PeakCut", outro: str = "") -> bool:
+    """An alert email to the address saved in Settings → Alerts, when there is one and email is set up.
+    Returns whether it was sent off."""
+    from . import config, mailer
+    to = accounts.settings().get("alert_email") or ""
+    if not to or not mailer.ready():
+        return False
+    url = config.PUBLIC_URL + (link if link.startswith("/") else "/app")
+    return mailer.send(to, subject, title, intro, button, url, outro, foot=mailer.FOOT_ALERT)

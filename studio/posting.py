@@ -64,7 +64,26 @@ def _next_slot(account_id, gap_min, cap):
     return t
 
 
-def enqueue(job, clip, account_ids, now=False) -> list:
+MAX_AHEAD_DAYS = 180     # how far ahead a post may be scheduled
+
+
+def check_time(at) -> float:
+    """A time someone picked to post at (seconds since 1970): a real number, not in the past, not too far ahead."""
+    try:
+        at = float(at)
+    except (TypeError, ValueError):
+        raise ValueError("Pick a date and time to post at.")
+    if at != at or at < time.time() - 120:
+        raise ValueError("That time has already passed. Pick a time in the future.")
+    if at > time.time() + MAX_AHEAD_DAYS * 86400:
+        raise ValueError(f"Posts can be scheduled up to {MAX_AHEAD_DAYS} days ahead.")
+    return max(at, time.time())
+
+
+def enqueue(job, clip, account_ids, now=False, at=None) -> list:
+    """Queue a clip for each account: now, at the time picked (`at`), or else in the account's next free slot,
+    which keeps the creator's gap between posts and their daily limit."""
+    at = check_time(at) if at is not None else None
     c = creators.get(job["creator"]) or creators.DEFAULTS
     made = []
     with _lock:
@@ -75,7 +94,7 @@ def enqueue(job, clip, account_ids, now=False) -> list:
             if any(p["job"] == job["id"] and p["clip"] == clip["id"] and p["account"] == aid
                    and p["status"] in OPEN + ("posted",) for p in _mine()):
                 continue  # never post the same clip to the same account twice
-            due = time.time() if now else _next_slot(aid, c["post_gap_min"], c["daily_cap"])
+            due = time.time() if now else at if at is not None else _next_slot(aid, c["post_gap_min"], c["daily_cap"])
             p = {"id": secrets.token_hex(8), "user": ctx.uid(), "job": job["id"], "clip": clip["id"], "creator": job["creator"],
                  "account": aid, "account_name": acc["name"], "platform": acc["platform"], "status": "scheduled",
                  "due_at": due, "created": time.time(), "title": clip.get("title") or clip.get("hook") or "Clip",
@@ -123,6 +142,8 @@ def _post(p):
             rid, url = accounts.youtube_upload(acc, path, title, cap + "\n\n#Shorts", clip.get("hashtags", []), creator["privacy"])
         elif acc["platform"] == "instagram":
             rid, url = accounts.instagram_upload(acc, path, f"{title}\n\n{cap}", job["id"])
+        elif acc["platform"] == "facebook":
+            rid, url = accounts.facebook_upload(acc, path, f"{title}\n\n{cap}")
         elif acc["platform"] == "tiktok":
             rid, url = accounts.tiktok_upload(acc, path, f"{title}\n\n{cap}", creator["privacy"])
         else:
@@ -194,6 +215,18 @@ def cancel(pid):
         if not p or p["status"] != "scheduled":
             raise ValueError("Only posts that are still waiting can be cancelled.")
         p["status"] = "cancelled"
+        _save()
+    _mirror(p)
+
+
+def reschedule(pid, at):
+    """Move a post that is still waiting to the time picked."""
+    at = check_time(at)
+    with _lock:
+        p = next((p for p in _mine() if p["id"] == pid), None)
+        if not p or p["status"] != "scheduled":
+            raise ValueError("Only posts that are still waiting can be moved.")
+        p["due_at"] = at
         _save()
     _mirror(p)
 

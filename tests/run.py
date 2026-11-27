@@ -75,7 +75,10 @@ def main() -> int:
                 ("speech models for other languages: Arabic, downloads, the second machine", ["tests/test_speech.py"]),
                 ("post text: write again with AI, edit, post without re-making", ["tests/test_post_text.py"]),
                 ("live recording stops and empty stream URLs", ["tests/test_live.py"]),
-                ("YouTube live chat: read, on the stream's clock, jumps noticed", ["tests/test_yt_chat.py"])]
+                ("YouTube live chat: read, on the stream's clock, jumps noticed", ["tests/test_yt_chat.py"]),
+                ("live clip alerts, and finding the streamer's webcam", ["tests/test_alerts_facecam.py"]),
+                ("TikTok sign-in check and drafts, Facebook Pages, the https address for sign-ins", ["tests/test_connect_pages.py"]),
+                ("caption language (Roman Urdu, English) and posting at a chosen time", ["tests/test_captions_schedule.py"])]
         for name, args in runs:
             print(f"\n=== {name} ===", flush=True)
             r = subprocess.run([sys.executable, *args], cwd=ROOT, env=env, capture_output=True, text=True, encoding="utf-8", errors="replace")

@@ -18,14 +18,20 @@ log = logging.getLogger("peakcut.mail")
 
 
 def ready() -> bool:
-    return bool(config.SMTP_HOST and config.MAIL_FROM)
+    # a service that needs signing in is only ready once its password is there too
+    return bool(config.SMTP_HOST and config.MAIL_FROM and (not config.SMTP_USER or config.smtp_password()))
 
 
 LOGO = config.ROOT / "web" / "brand" / "logo-email.png"   # PNG: email apps don't show SVG
 LOGO_CID = "peakcut-logo"
 
 
-def _html(title: str, intro: str, button: str, link: str, outro: str, logo_src: str = "cid:" + LOGO_CID) -> str:
+FOOT_ACCOUNT = "You're getting this because of your PeakCut account. We only email you about your account."
+FOOT_ALERT = "You're getting this because you asked PeakCut for alert emails. Change it in Settings → Alerts."
+
+
+def _html(title: str, intro: str, button: str, link: str, outro: str, logo_src: str = "cid:" + LOGO_CID,
+          foot: str = FOOT_ACCOUNT) -> str:
     """The branded email: logo, a white card with the message and one big button, and a quiet footer.
     Tables and inline styles only, because that is what every email app renders the same way."""
     e = html.escape
@@ -48,12 +54,12 @@ def _html(title: str, intro: str, button: str, link: str, outro: str, logo_src: 
           <table role="presentation" cellpadding="0" cellspacing="0"><tr><td style="border-radius:12px;background:#FF8B33">
             <a href="{e(link)}" style="display:inline-block;padding:14px 28px;font-family:{font};font-size:16px;font-weight:700;color:#2A1A12;text-decoration:none;border-radius:12px">{e(button)}</a>
           </td></tr></table></td></tr>
-        <tr><td style="font-family:{font};font-size:14px;line-height:1.6;color:#7A6A60;padding-bottom:22px">{e(outro)}</td></tr>
+        <tr><td style="font-family:{font};font-size:14px;line-height:1.6;color:#7A6A60;padding-bottom:22px;white-space:pre-line">{e(outro)}</td></tr>
         <tr><td style="border-top:1px solid #EFE8E3;padding-top:18px;font-family:{font};font-size:12px;line-height:1.6;color:#9C8A7E">
           Button not working? Copy this link into your browser:<br><a href="{e(link)}" style="color:#A9480A;word-break:break-all">{e(link)}</a></td></tr>
       </table></td></tr>
     <tr><td align="center" style="padding:24px 10px 0;font-family:{font};font-size:12px;line-height:1.7;color:#9C8A7E">
-      You're getting this because of your PeakCut account. We only email you about your account.<br>
+      {e(foot)}<br>
       <a href="{e(site)}" style="color:#7A6A60;text-decoration:underline">PeakCut</a> &nbsp;·&nbsp;
       <a href="{e(site)}/privacy" style="color:#7A6A60;text-decoration:underline">Privacy</a> &nbsp;·&nbsp;
       <a href="{e(site)}/terms" style="color:#7A6A60;text-decoration:underline">Terms</a></td></tr>
@@ -68,7 +74,8 @@ def preview(title="Confirm your email", intro="Thanks for joining PeakCut. Confi
     return _html(title, intro, button, link or config.PUBLIC_URL + "/auth/verify?t=example", outro, logo_src=data)
 
 
-def send(to: str, subject: str, title: str, intro: str, button: str, link: str, outro: str) -> bool:
+def send(to: str, subject: str, title: str, intro: str, button: str, link: str, outro: str,
+         foot: str = FOOT_ACCOUNT) -> bool:
     """Send in the background. Returns False when no mail service is set up (the link goes to the log)."""
     if [a for _n, a in getaddresses([to])] != [to]:   # one address only: never mail someone the address list sneaks in
         log.warning("Not sending %r: %r is not a single email address", subject, to)
@@ -86,7 +93,7 @@ def send(to: str, subject: str, title: str, intro: str, button: str, link: str, 
     msg["Subject"] = subject
     msg["Message-ID"] = make_msgid(domain=addr.split("@")[-1] if "@" in addr else None)
     msg.set_content(f"{title}\n\n{intro}\n\n{button}: {link}\n\n{outro}\n")
-    msg.add_alternative(_html(title, intro, button, link, outro), subtype="html")
+    msg.add_alternative(_html(title, intro, button, link, outro, foot=foot), subtype="html")
     if LOGO.is_file():   # the logo travels inside the email, so it shows without loading anything from the web
         msg.get_payload()[1].add_related(LOGO.read_bytes(), maintype="image", subtype="png", cid=f"<{LOGO_CID}>",
                                          filename="peakcut.png", disposition="inline")

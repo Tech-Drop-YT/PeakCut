@@ -382,6 +382,33 @@ def see(prompt: str, image: bytes, timeout: float | None = None) -> tuple[str, i
     return text, int(u.get("prompt_tokens") or 0), int(u.get("completion_tokens") or 0)
 
 
+HEAR_BACKUP = "gemini-2.5-flash"   # listens well, and is used when the chosen models are too busy
+
+
+def hear(prompt: str, audio: bytes, schema: dict, timeout: float | None = None, model: str | None = None) -> tuple:
+    """Ask the model about a piece of sound (MP3): (its answer as JSON, tokens in, tokens out).
+
+    Only Gemini takes sound in an ordinary request; with any other service this raises, and the caller carries on
+    without it."""
+    if not ready() or not audio or not models():
+        raise RuntimeError("No AI is set up.")
+    if PROVIDERS[provider()][2] != "gemini":
+        raise RuntimeError("Only Gemini can listen to sound.")
+    model = model or models()[0]
+    body = {"contents": [{"role": "user", "parts": [
+                {"text": prompt}, {"inline_data": {"mimeType": "audio/mp3", "data": base64.b64encode(audio).decode()}}]}],
+            "generationConfig": {"temperature": 0.2, "responseMimeType": "application/json", "responseSchema": schema}}
+    r = httpx.post(f"{base_url()}/{_gem(model)}:generateContent", json=body, headers={"x-goog-api-key": key()},
+                   timeout=timeout or 180)
+    if r.status_code != 200:
+        _fail(r, model)
+    data = r.json()
+    text = "".join(p.get("text", "") for p in data["candidates"][0]["content"]["parts"])
+    u = data.get("usageMetadata", {})
+    sent = int(u.get("promptTokenCount") or 0)
+    return json.loads(text), sent, max(0, int(u.get("totalTokenCount") or 0) - sent)
+
+
 def _gem(model: str) -> str:
     """Gemini names models "models/gemini-2.5-flash"; the address already ends in /models, so only the bare id is used."""
     return model.removeprefix("models/")

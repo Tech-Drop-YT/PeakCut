@@ -21,7 +21,9 @@ DEFAULTS = {"name": "", "channel": "", "style": "bounce", "layout": "blur", "cap
             "trigger_words": "clip that, clip it",
             "autopost": False, "accounts": [], "post_min_score": 75, "post_gap_min": 45, "daily_cap": 6,
             "privacy": "public", "post_footer": "", "rate_per_1k": 0.0, "channels": {},
-            "lang": "en"}    # the language this creator speaks: picks the speech model, for live recordings too
+            "lang": "en",    # the language this creator speaks: picks the speech model, for live recordings too
+            "caption_lang": "auto"}   # captions: "auto" (as spoken), "roman" (Roman Urdu / Hinglish) or "en" (English)
+CAPTION_LANGS = ("auto", "roman", "en")
 PLATFORMS = ("youtube", "twitch", "kick")
 
 
@@ -100,6 +102,8 @@ def _clean(data: dict) -> dict:
             v = v if v in ("both", "either") else "both"
         elif k == "privacy":
             v = v if v in ("public", "unlisted", "private") else "public"
+        elif k == "caption_lang":
+            v = v if v in CAPTION_LANGS else "auto"
         elif k == "lang":
             from . import fetch_model
             v = v if fetch_model.known(v) else "en"
