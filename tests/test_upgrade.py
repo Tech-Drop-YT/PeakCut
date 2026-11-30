@@ -140,6 +140,11 @@ before = {str(p.relative_to(data)): p.stat().st_size for p in data.rglob("*") if
 
 # ---------------------------------------------------------------- the new code finds the folder from storage.json
 env = {k: v for k, v in os.environ.items() if not k.startswith("PEAKCUT_") and k not in ("DATABASE_URL",)}
+# settings in this computer's own .env would still be read: blank them, so this runs like a fresh install
+for line in ((ROOT / ".env").read_text(encoding="utf-8").splitlines() if (ROOT / ".env").exists() else []):
+    k = line.split("=", 1)[0].strip()
+    if "=" in line and (k.startswith("PEAKCUT_") or k in ("DATABASE_URL", "GOOGLE_CLIENT_ID", "GOOGLE_CLIENT_SECRET")):
+        env[k] = "587" if k == "PEAKCUT_SMTP_PORT" else ""
 env.update(PEAKCUT_STORAGE_FILE=str(top / "storage.json"), PEAKCUT_MODELS=os.environ.get("PEAKCUT_MODELS", ""), PYTHONIOENCODING="utf-8")
 r = subprocess.run([sys.executable, "-c", "from studio import config; print(config.DATA_DIR); print(config.ACCOUNTS)"], cwd=ROOT, env=env,
                    capture_output=True, text=True, encoding="utf-8")

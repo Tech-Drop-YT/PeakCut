@@ -64,6 +64,10 @@ def _read(path: Path) -> dict:
         return {}
 
 
+_LOCAL: set = set()       # this app's own recording ffmpegs, stopped when the app stops (stop_all)
+PID_FILE = "ffmpeg.pid"   # next to a recording's buffer: which ffmpeg records it, so one left behind can be found
+
+
 class Local:
     """ffmpeg as a child of the app (no recorder service)."""
 
@@ -72,6 +76,12 @@ class Local:
         cmd = adskip.prepare(cmd)                 # Twitch read through the ad-skipping relay (studio/adskip.py)
         with open(Path(cwd).parent / "ffmpeg.log", "ab") as errlog:
             self.proc = subprocess.Popen(cmd, cwd=cwd, stdout=subprocess.DEVNULL, stderr=errlog, creationflags=media.NO_WINDOW)
+        self.pid_file = Path(cwd).parent / PID_FILE
+        try:
+            self.pid_file.write_text(str(self.proc.pid), encoding="utf-8")
+        except (OSError, AttributeError):
+            pass
+        _LOCAL.add(self)
 
     def alive(self) -> bool:
         return self.proc.poll() is None
@@ -93,6 +103,46 @@ class Local:
                 self.proc.wait(timeout=5)
             except subprocess.TimeoutExpired:
                 pass
+        _LOCAL.discard(self)
+        try:
+            if self.pid_file.read_text(encoding="utf-8").strip() == str(self.proc.pid):
+                self.pid_file.unlink()
+        except (OSError, AttributeError):
+            pass
+
+
+def stop_all():
+    """The app is stopping: its recording ffmpegs stop with it. Left running, one goes on asking the platform for the
+    stream for hours (even after it has ended), which gets this computer blocked ("Too Many Requests")."""
+    for cap in list(_LOCAL):
+        if cap.alive():
+            cap.proc.terminate()
+    for cap in list(_LOCAL):
+        cap._reap()
+
+
+def stop_strays():
+    """At start: a recording ffmpeg an earlier run of the app left behind (stopped hard, or crashed) is stopped.
+    Only an ffmpeg named in a recording's ffmpeg.pid and no longer a child of any app is touched."""
+    if os.name == "nt" or remote():
+        return 0
+    import signal
+    n = 0
+    for f in (config.DATA_DIR / "users").glob(f"*/creators/*/live/*/{PID_FILE}"):
+        try:
+            pid = int(f.read_text(encoding="utf-8").strip())
+            ps = subprocess.run(["ps", "-o", "ppid=,command=", "-p", str(pid)], capture_output=True, text=True, timeout=5).stdout.split(None, 1)
+            if len(ps) == 2 and ps[0] == "1" and ps[1].startswith("ffmpeg"):
+                os.kill(pid, signal.SIGTERM)
+                n += 1
+            f.unlink(missing_ok=True)
+        except (OSError, ValueError, subprocess.SubprocessError):
+            pass
+    return n
+
+
+import atexit  # noqa: E402
+atexit.register(stop_all)
 
 
 class Remote:

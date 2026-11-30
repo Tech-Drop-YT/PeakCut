@@ -8,6 +8,7 @@ from urllib.parse import parse_qs, urlparse
 os.environ["PEAKCUT_DATA"] = tempfile.mkdtemp(prefix="pc-connect-")
 os.environ["PEAKCUT_TIKTOK_CLIENT_KEY"], os.environ["PEAKCUT_TIKTOK_CLIENT_SECRET"] = "sbtestkey123", "s3cret"
 os.environ["PEAKCUT_FB_APP_ID"], os.environ["PEAKCUT_FB_APP_SECRET"] = "1234567890", "fbsecret"
+os.environ.update(PEAKCUT_PUBLIC_URL="", PEAKCUT_ACCOUNTS="0", PEAKCUT_FB_CONFIG_ID="")   # this computer's own .env must not leak in
 sys.path.insert(0, ".")
 from studio import accounts, auth, ctx, db  # noqa: E402
 
@@ -72,6 +73,12 @@ with ctx.as_user(uid):
     url = accounts.connect_url("facebook")
     q = {k: v[0] for k, v in parse_qs(urlparse(url).query).items()}
     check("the Facebook sign-in asks to post on Pages", q["scope"], lambda s: "pages_manage_posts" in s)
+    accounts.save_app("facebook", *accounts.app_keys("facebook"), config_id="5550001112223334")
+    q2 = {k: v[0] for k, v in parse_qs(urlparse(accounts.connect_url("facebook")).query).items()}
+    check("a Login for Business app names its configuration instead of listing permissions",
+          ("scope" in q2, q2.get("config_id")), (False, "5550001112223334"))
+    check("its configuration ID shows as saved", accounts.apps_public()["facebook"]["facebook"], True)
+    q = {**q2, "state": q2["state"]}
 
     def fb_get(url, params=None, **k):
         if url.endswith("/oauth/access_token"):
@@ -83,7 +90,23 @@ with ctx.as_user(uid):
             return R({"status": {"video_status": "ready"}})
         return R({})
 
-    accounts.httpx.get = fb_get
+    granted = ["pages_show_list", "business_management"]       # what a configuration without the posting permissions gives
+
+    def fb_get_perm(url, params=None, **k):
+        if url.endswith("/me/permissions"):
+            return R({"data": [{"permission": x, "status": "granted"} for x in granted]})
+        return fb_get(url, params, **k)
+
+    accounts.httpx.get = fb_get_perm
+    try:
+        accounts.connect_finish("facebook", "fbcode", q["state"])
+        check("a Page without permission to post is not connected", False)
+    except ValueError as e:
+        check("a Page without permission to post is not connected, and it says what is missing",
+              "pages_manage_posts" in str(e) and "Configurations" in str(e), True)
+    check("...nothing was added", [a for a in accounts.list_accounts() if a["platform"] == "facebook"], [])
+    granted += ["pages_read_engagement", "pages_manage_posts"]
+    q = {k: v[0] for k, v in parse_qs(urlparse(accounts.connect_url("facebook")).query).items()}
     accounts.connect_finish("facebook", "fbcode", q["state"])
     pages = [a for a in accounts.list_accounts() if a["platform"] == "facebook"]
     check("every Page chosen is connected", sorted(a["name"] for a in pages), ["My Page", "Other Page"])
@@ -117,6 +140,10 @@ check("the sign-in return is passed on to PeakCut's own address", (r.status_code
 for path in ("/app", "/api/settings", "/api/jobs", "/oauth/youtube/callback?code=1", "/"):
     check(f"nothing else opens through it: {path}", web.get(path, follow_redirects=False).status_code, 404)
 check("nor can anything be sent through it", web.post("/api/settings", json={}).status_code, 404)
+
+from studio import posting  # noqa: E402
+check("a clip sent to TikTok drafts is not called posted", posting._draft({"platform": "tiktok", "remote_id": "v_inbox_file~v2.1"}), True)
+check("a clip TikTok published is", posting._draft({"platform": "tiktok", "remote_id": "7712345"}), False)
 
 print("ALL PASSED" if not fails else f"{len(fails)} FAILED: {fails}")
 sys.exit(1 if fails else 0)

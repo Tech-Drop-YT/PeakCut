@@ -123,6 +123,8 @@ def resolve(url: str, height: int = 720) -> dict:
     import yt_dlp
     opts = {"quiet": True, "no_warnings": True, "noplaylist": True, "logger": _Quiet(),
             "format": f"b[height<={height}]/bv*[height<={height}]+ba/b"}
+    if media.js_runtimes():
+        opts["js_runtimes"] = {r: {} for r in media.js_runtimes()}
     if media.is_youtube(url) and media.youtube_paused():
         raise NotLive(media.YT_BLOCKED)
     try:
@@ -682,6 +684,8 @@ class Session:
                 f.unlink(missing_ok=True)
             cmd = [sys.executable, "-m", "yt_dlp", "--quiet", "--no-warnings", "--skip-download", "--write-subs",
                    "--sub-langs", "live_chat", "-o", "c.%(ext)s"]
+            for r in media.js_runtimes():
+                cmd += ["--js-runtimes", r]
             cmd.append(f"https://www.youtube.com/watch?v={self.yt_video}")
             since = time.time() - 2
             try:
@@ -1621,6 +1625,9 @@ def _stopped_for_good(job):
 
 
 def start():
+    from . import capture
+    if capture.stop_strays():
+        print("Stopped a live recording left running by an earlier PeakCut")
     paused = []
     for j in jobs.all_jobs():
         if j.get("attach"):

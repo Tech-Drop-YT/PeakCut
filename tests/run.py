@@ -27,7 +27,8 @@ def main() -> int:
            "PEAKCUT_SMTP_HOST": "", "PEAKCUT_VERIFY_EMAIL": "1",   # the tests cover the confirm-your-email rule
            "GOOGLE_CLIENT_ID": "", "GOOGLE_CLIENT_SECRET": "", "GOOGLE_CLIENT_FILE": "", "PYTHONUNBUFFERED": "1",
            "PEAKCUT_AI_KEY": "", "PEAKCUT_AI_KEY_FILE": "", "PEAKCUT_AI_MODELS": "",
-           "PEAKCUT_UPLOAD_PART_MB": "5", "PEAKCUT_MAX_UPLOAD_MB": "64"}
+           "PEAKCUT_UPLOAD_PART_MB": "5", "PEAKCUT_MAX_UPLOAD_MB": "64",
+           "PEAKCUT_SIGNUP_CODE": "", "PEAKCUT_FB_CONFIG_ID": ""}   # this computer's own invite code must not stop test sign-ups
     log = data / "server.log"
     failed = []
     with log.open("w", encoding="utf-8") as out:
@@ -115,7 +116,8 @@ def main() -> int:
                 ("YouTube live chat: read, on the stream's clock, jumps noticed", ["tests/test_yt_chat.py"]),
                 ("TikTok sign-in check and drafts, Facebook Pages, the https address for sign-ins", ["tests/test_connect_pages.py"]),
                 ("live clip alerts, a backup AI model, hashtags that matter", ["tests/test_alerts.py"]),
-                ("signing up with an invite code", ["tests/test_invite.py"])]
+                ("signing up with an invite code", ["tests/test_invite.py"]),
+                ("a live recording stops with PeakCut", ["tests/test_capture_stop.py"])]
         for name, args in runs:
             print(f"\n=== {name} ===", flush=True)
             r = subprocess.run([sys.executable, *args], cwd=ROOT, env=env, capture_output=True, text=True, encoding="utf-8", errors="replace")

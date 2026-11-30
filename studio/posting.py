@@ -43,12 +43,18 @@ def _day(t):
     return time.strftime("%Y-%m-%d", time.localtime(t))
 
 
+def _draft(p) -> bool:
+    """Was this sent to TikTok drafts (the owner still posts it in the TikTok app) rather than posted?"""
+    return bool(p.get("draft") or (p.get("platform") == "tiktok" and str(p.get("remote_id") or "").startswith("v_inbox")))
+
+
 def _mirror(p):
     """Copy the post's state onto its clip so the clip card can show it."""
     job = jobs.get(p["job"])
     clip = next((c for c in job["clips"] if c["id"] == p["clip"]), None) if job else None
     if clip is not None:
-        clip.setdefault("posts", {})[p["id"]] = {k: p.get(k) for k in ("account", "account_name", "platform", "status", "url", "due_at", "error", "processing")}
+        clip.setdefault("posts", {})[p["id"]] = {**{k: p.get(k) for k in ("account", "account_name", "platform", "status", "url", "due_at", "error", "processing")},
+                                                 "draft": _draft(p)}
         jobs.save(job)
 
 
@@ -200,8 +206,10 @@ def _post(p):
             # stays "posting" and becomes "posted" once YouTube says it's ready to watch (_processing below)
             p.update(status="posting", processing=True, uploaded_at=time.time(), remote_id=rid, url=url, error=None)
         else:
-            p.update(status="posted", posted_at=time.time(), remote_id=rid, url=url, error=None)
-            creators.log(p["creator"], f"Posted to {acc['name']}: {title}")
+            # a TikTok draft is not on the profile yet: its owner finishes it in the TikTok app (inbox)
+            draft = acc["platform"] == "tiktok" and str(rid).startswith("v_inbox")
+            p.update(status="posted", posted_at=time.time(), remote_id=rid, url=url, error=None, draft=draft)
+            creators.log(p["creator"], f"Sent to the TikTok drafts of {acc['name']}: {title}" if draft else f"Posted to {acc['name']}: {title}")
     except Exception as e:  # noqa: BLE001
         if "quotaExceeded" in str(e) or "dailyLimitExceeded" in str(e):
             # the app's own daily allowance from Google (every channel together) is used up: every YouTube post waits
@@ -224,6 +232,11 @@ def _post(p):
             return
         p["tries"] += 1
         p["error"] = str(e)[-300:]
+        if acc and acc.get("platform") == "facebook" and "permission" in str(e).lower():
+            # trying again won't help: the Page must be connected again with the posting permissions
+            p["tries"] = 99
+            p["error"] = ("Facebook refused: PeakCut doesn't have permission to post on this Page. Add pages_read_engagement "
+                          "and pages_manage_posts to your Meta app's configuration, then disconnect the Page and connect it again.")
         if p["tries"] < 3 and clip and acc:
             p.update(status="scheduled", due_at=time.time() + 600)  # try again in 10 minutes
         else:
@@ -435,6 +448,7 @@ def _row(p, names) -> dict:
     """One post as the schedule shows it: never the owner's id, plus the clip's cover picture when it still exists."""
     r = {k: v for k, v in p.items() if k not in ("user", "remote_id", "tries", "waited")}
     r["creator_name"] = names.get(p.get("creator"), "")
+    r["draft"] = _draft(p)
     r["at"] = p.get("posted_at") if p["status"] == "posted" and p.get("posted_at") else p["due_at"]
     job = jobs.get(p["job"])
     clip = next((c for c in job["clips"] if c["id"] == p["clip"]), None) if job else None

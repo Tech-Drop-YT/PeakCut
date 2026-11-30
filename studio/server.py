@@ -84,6 +84,13 @@ def whats_new_page():
     return RedirectResponse("/app/updates", 303)
 
 
+@app.on_event("shutdown")
+def _stop_recorders():
+    """PeakCut is stopping: its live recordings stop with it (see capture.stop_all)."""
+    from . import capture
+    capture.stop_all()
+
+
 @app.on_event("startup")
 def _startup():
     db.init()

@@ -37,6 +37,7 @@ TT = "https://open.tiktokapis.com/v2"
 TT_SCOPES = "user.info.basic,video.publish,video.upload"
 FB_UPLOAD = "https://rupload.facebook.com/video-upload/v21.0"
 FB_SCOPES = "pages_show_list,pages_read_engagement,pages_manage_posts"
+FB_POST_NEEDS = ("pages_show_list", "pages_read_engagement", "pages_manage_posts")     # without these, posts are refused
 PLATFORM_NAMES = {"youtube": "YouTube", "instagram": "Instagram", "tiktok": "TikTok", "facebook": "Facebook"}
 
 
@@ -117,6 +118,13 @@ def ig_config() -> str:
     return str((_apps_saved().get("instagram") or {}).get("config") or config.env("PEAKCUT_IG_CONFIG_ID") or "").strip()
 
 
+def fb_config() -> str:
+    """The configuration ID of a "Facebook Login for Business" app (set in the dashboard or PEAKCUT_FB_CONFIG_ID).
+    Such apps refuse a list of permissions in the sign-in link: the permissions are chosen in the configuration on
+    Meta's side, and the link only names it."""
+    return str((_apps_saved().get("facebook") or {}).get("config") or config.env("PEAKCUT_FB_CONFIG_ID") or "").strip()
+
+
 def app_open(platform: str) -> bool:
     """Is this platform's app open to everyone? Yes unless an admin unticked it: until a platform approves an app
     only its testers can sign in, so ordinary users are then not offered a Connect button that would fail; admins
@@ -150,6 +158,8 @@ def apps_public() -> dict:
                          "from_dashboard": bool((_apps_saved().get(name) or {}).get("id")), "open": app_open(platform)}
     out["instagram"].update(config_label="Login configuration ID (Facebook login, newer Meta apps)", facebook=bool(ig_config()),
                             config_hint=ig_config()[:6] + "…" if len(ig_config()) > 10 else ig_config())
+    out["facebook"].update(config_label="Configuration ID (Facebook Login for Business → Configurations)", facebook=bool(fb_config()),
+                           config_hint=fb_config()[:6] + "…" if len(fb_config()) > 10 else fb_config())
     from . import tunnel
     out["_tunnel"] = {"installed": tunnel.available(), "url": tunnel.url()}
     return out
@@ -177,7 +187,7 @@ def save_app(platform: str, cid: str, secret: str, config_id=None, opened=None) 
         data = dict(_apps_saved())
         was_open = (_apps_saved().get(name) or {}).get("open", True)
         data[name] = {"id": cid, "secret": secret, "open": bool(opened) if opened is not None else was_open,
-                      **({"config": cfg} if cfg and platform == "instagram" else {})}
+                      **({"config": cfg} if cfg and platform in ("instagram", "facebook") else {})}
         tmp = _apps_file().with_suffix(".tmp")
         tmp.write_text(json.dumps(data), encoding="utf-8")
         try:
@@ -218,8 +228,11 @@ def connect_url(platform: str) -> str:
             "client_id": cid, "redirect_uri": redirect, "response_type": "code", "scope": YT_SCOPES,
             "access_type": "offline", "prompt": "consent", "state": state})
     if platform == "facebook":
+        # a "Facebook Login for Business" app names its configuration, which holds the permissions; an older
+        # Facebook Login app lists the permissions itself
+        ask = {"config_id": fb_config(), "override_default_response_type": "true"} if fb_config() else {"scope": FB_SCOPES}
         return "https://www.facebook.com/v21.0/dialog/oauth?" + urlencode({
-            "client_id": cid, "redirect_uri": redirect, "response_type": "code", "scope": FB_SCOPES, "state": state})
+            "client_id": cid, "redirect_uri": redirect, "response_type": "code", **ask, "state": state})
     if platform == "instagram" and ig_config():
         # exactly the login link Meta's dashboard gives for an "Instagram Login Compatible" configuration: the page
         # leads with "Continue with Instagram", so people sign in with Instagram, not a Facebook account
@@ -911,6 +924,19 @@ def _facebook_finish(code: str) -> dict:
     long = _fb(httpx.get(f"{FB}/oauth/access_token", params={"grant_type": "fb_exchange_token", "client_id": cid,
                                                             "client_secret": secret, "fb_exchange_token": short["access_token"]},
                          timeout=30), "Keeping the Facebook sign-in")
+    # Facebook lets someone untick permissions, and a Login for Business configuration may simply not include them:
+    # then the Page connects but every post is refused. Say so now, not at the first post.
+    try:
+        got = httpx.get(f"{FB}/me/permissions", params={"access_token": long["access_token"]}, timeout=30).json().get("data")
+    except (httpx.HTTPError, ValueError):
+        got = None
+    if isinstance(got, list):
+        have = {x.get("permission") for x in got if x.get("status") == "granted"}
+        missing = [x for x in FB_POST_NEEDS if x not in have]
+        if missing:
+            raise ValueError("Facebook didn't give PeakCut permission to post (missing: " + ", ".join(missing) + "). "
+                             "In your Meta app, open Facebook Login for Business → Configurations, add these permissions "
+                             "to the configuration, then press Connect again and allow everything.")
     pages = _fb(httpx.get(f"{FB}/me/accounts", params={"fields": "id,name,access_token,tasks", "limit": 100,
                                                       "access_token": long["access_token"]}, timeout=30),
                 "Reading your Facebook Pages").get("data") or []

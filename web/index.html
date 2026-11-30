@@ -2540,7 +2540,8 @@ const PLAT = {
 };
 // the posting apps in the top bar: each one's status at a glance, one click to connect or open it
 const APPS_BAR = {youtube: ["YouTube", "#FF0000", '<svg viewBox="0 0 24 24"><path fill="#fff" d="M23.5 6.19a3.02 3.02 0 0 0-2.12-2.14C19.5 3.55 12 3.55 12 3.55s-7.5 0-9.38.5A3.02 3.02 0 0 0 .5 6.19C0 8.07 0 12 0 12s0 3.93.5 5.81a3.02 3.02 0 0 0 2.12 2.14c1.88.5 9.38.5 9.38.5s7.5 0 9.38-.5a3.02 3.02 0 0 0 2.12-2.14C24 15.93 24 12 24 12s0-3.93-.5-5.81zM9.55 15.57V8.43L15.82 12l-6.27 3.57z"/></svg>'], instagram: ["Instagram", "linear-gradient(45deg,#F58529,#DD2A7B,#8134AF)", '<svg viewBox="0 0 24 24"><path fill="#fff" d="M12 2.16c3.2 0 3.58.01 4.85.07 1.17.05 1.8.25 2.23.41.56.22.96.48 1.38.9.42.42.68.82.9 1.38.16.42.36 1.06.41 2.23.06 1.27.07 1.65.07 4.85s-.01 3.58-.07 4.85c-.05 1.17-.25 1.8-.41 2.23a3.7 3.7 0 0 1-.9 1.38c-.42.42-.82.68-1.38.9-.42.16-1.06.36-2.23.41-1.27.06-1.65.07-4.85.07s-3.58-.01-4.85-.07c-1.17-.05-1.8-.25-2.23-.41a3.7 3.7 0 0 1-1.38-.9 3.7 3.7 0 0 1-.9-1.38c-.16-.42-.36-1.06-.41-2.23C2.17 15.58 2.16 15.2 2.16 12s.01-3.58.07-4.85c.05-1.17.25-1.8.41-2.23.22-.56.48-.96.9-1.38.42-.42.82-.68 1.38-.9.42-.16 1.06-.36 2.23-.41C8.42 2.17 8.8 2.16 12 2.16zM12 5.84a6.16 6.16 0 1 0 0 12.32 6.16 6.16 0 0 0 0-12.32zm0 10.16a4 4 0 1 1 0-8 4 4 0 0 1 0 8zm6.4-11.85a1.44 1.44 0 1 0 0 2.88 1.44 1.44 0 0 0 0-2.88z"/></svg>'],
-                  tiktok: ["TikTok", "#000", '<svg viewBox="0 0 24 24"><path fill="#fff" d="M19.59 6.69a4.83 4.83 0 0 1-3.77-4.25V2h-3.45v13.67a2.89 2.89 0 0 1-5.2 1.74 2.89 2.89 0 0 1 2.31-4.64c.3 0 .59.04.86.13v-3.5a6.37 6.37 0 0 0-.86-.05A6.34 6.34 0 0 0 3.15 15.7a6.34 6.34 0 0 0 10.86 4.43 6.3 6.3 0 0 0 1.81-4.43V8.73a8.2 8.2 0 0 0 4.77 1.52V6.8a4.85 4.85 0 0 1-1-.11z"/></svg>']};
+                  tiktok: ["TikTok", "#000", '<svg viewBox="0 0 24 24"><path fill="#fff" d="M19.59 6.69a4.83 4.83 0 0 1-3.77-4.25V2h-3.45v13.67a2.89 2.89 0 0 1-5.2 1.74 2.89 2.89 0 0 1 2.31-4.64c.3 0 .59.04.86.13v-3.5a6.37 6.37 0 0 0-.86-.05A6.34 6.34 0 0 0 3.15 15.7a6.34 6.34 0 0 0 10.86 4.43 6.3 6.3 0 0 0 1.81-4.43V8.73a8.2 8.2 0 0 0 4.77 1.52V6.8a4.85 4.85 0 0 1-1-.11z"/></svg>'],
+                  facebook: ["Facebook", "#1877F2", '<svg viewBox="0 0 24 24"><path fill="#fff" d="M15.1 23.9v-8.4h2.8l.5-3.5h-3.3V9.8c0-1 .5-1.9 2-1.9h1.5V4.9s-1.4-.2-2.7-.2c-2.7 0-4.5 1.6-4.5 4.6V12H8.3v3.5h3.1v8.4"/></svg>']};
 function appsBar() {      // one small button: the three apps' icons overlapping, and how many are connected
   const accs = S.accounts || [], n = Object.keys(APPS_BAR).filter(k => accs.some(a => a.platform === k)).length;
   const icons = Object.entries(APPS_BAR).map(([k, [name, bg, svg]]) =>
@@ -4055,7 +4056,7 @@ function clipWhere(c, full) {      // where a clip went; `full` (the clip window
   return `<div class="cw">${ps.map(p => {
     const due = p.status === "scheduled" && (p.due_at || 0) * 1000 <= Date.now() + 5000;     // "now", or its time has come: going out
     const retry = p.status === "scheduled" && p.error && !due;                              // it failed and tries again by itself
-    const [k, l] = p.status === "posted" ? ["ok", "Posted"] : p.status === "failed" ? ["bad", "Failed"] : p.status === "posting" && p.processing ? ["run", "Processing on YouTube…"] : p.status === "posting" || due ? ["run", "Posting…"]
+    const [k, l] = p.status === "posted" ? (p.draft ? ["warn", "In TikTok drafts"] : ["ok", "Posted"]) : p.status === "failed" ? ["bad", "Failed"] : p.status === "posting" && p.processing ? ["run", "Processing on YouTube…"] : p.status === "posting" || due ? ["run", "Posting…"]
       : retry ? ["warn", `Failed · retry ${clock(p.due_at)}`] : ["wait", `${clock(p.due_at)}`];
     const inner = `${schPlat(p.platform)}<span class="cw-a">${esc(p.account_name)}</span><span class="cw-s ${k}">${k === "run" ? `<i class="cw-spin"></i>` : ""}${esc(l)}</span>${p.url ? ic("upright") : ""}`;
     const row = p.url ? `<a class="cw-r ${k}" href="${esc(p.url)}" target="_blank" rel="noopener" title="Open on ${esc(APPS_BAR[p.platform]?.[0] || "")}">${inner}</a>`
@@ -4743,7 +4744,7 @@ function drawOverview() {
   const sum = k => o.creators.reduce((a, r) => a + r[k], 0);
   const d14 = k => (o.daily || []).reduce((a, d) => a + d[k], 0);
   const state = r => r.state === "recording" ? `<span class="pill live"><span class="dot"></span>Recording</span>` : r.state === "waiting" ? `<span class="pill warn">Waiting for live</span>` : `<span class="pill">Idle</span>`;
-  const pst = p => p.status === "posted" ? `<span class="pill ok">Posted</span>` : p.status === "failed" ? `<span class="pill bad">Failed</span>` : p.status === "posting" ? `<span class="pill warn">Posting now</span>` : `<span class="pill warn">${clock(p.due_at)}</span>`;
+  const pst = p => p.status === "posted" ? (p.draft ? `<span class="pill warn">In TikTok drafts</span>` : `<span class="pill ok">Posted</span>`) : p.status === "failed" ? `<span class="pill bad">Failed</span>` : p.status === "posting" ? `<span class="pill warn">Posting now</span>` : `<span class="pill warn">${clock(p.due_at)}</span>`;
   const steps = nextSteps(o);
   put(box, `<div class="tiles">
       <div class="tile"><i>${ic("radio")}</i><b>${o.recording}</b><span>Recording now</span></div>
@@ -4793,7 +4794,7 @@ const schKey = t => { const d = new Date(t); return `${d.getFullYear()}-${String
 const schTime = t => new Date(t * 1000).toLocaleTimeString([], {hour: "2-digit", minute: "2-digit"});
 const schPlat = (k, big) => { const a = APPS_BAR[k]; return a ? `<span class="sch-plat${big ? " big" : ""}" style="background:${a[1]}" title="${esc(a[0])}">${a[2]}</span>` : ""; };
 const schShort = t => { const d = new Date(t * 1000), h = d.getHours(); return `${h % 12 || 12}${d.getMinutes() ? ":" + String(d.getMinutes()).padStart(2, "0") : ""}${h < 12 ? "a" : "p"}`; };
-const schStat = p => p.status === "posted" ? ["ok", "Posted"] : p.status === "failed" ? ["bad", "Failed"] : p.status === "cancelled" ? ["off", "Cancelled"]
+const schStat = p => p.status === "posted" ? (p.draft ? ["warn", "In TikTok drafts"] : ["ok", "Posted"]) : p.status === "failed" ? ["bad", "Failed"] : p.status === "cancelled" ? ["off", "Cancelled"]
   : p.status === "posting" ? ["run", "Posting now"] : p.error ? ["warn", "Retrying"] : p.at * 1000 < Date.now() - 60000 ? ["run", "Starting"] : ["wait", "Waiting"];
 const SCH_ST = {scheduled: ["Waiting", "warn"], posting: ["Posting now", "warn"], posted: ["Posted", "ok"], failed: ["Failed", "bad"], cancelled: ["Cancelled", ""]};
 const schPill = p => { const [k, l] = schStat(p); return `<span class="pill ${{ok: "ok", bad: "bad", warn: "warn", run: "warn", wait: ""}[k] || ""}">${esc(l)}</span>`; };
@@ -5018,6 +5019,8 @@ function schOpen(id) {
   } else if (p.status === "posting") {
     box = p.processing ? `<div class="sch-box run"><b>Processing</b><h3>Uploaded to ${esc(pl)}, which is processing it</h3><p>It shows as posted once it's ready to watch. You can close this.</p></div>`
       : `<div class="sch-box run"><b>Posting now</b><h3>Uploading to ${esc(pl)}</h3><p>This takes a minute or two. You can close this.</p></div>`;
+  } else if (p.status === "posted" && p.draft) {
+    box = `<div class="sch-box warn"><b>In TikTok drafts</b><h3>Waiting for you in the TikTok app</h3><p>TikTok hasn't approved this server's app for posting yet, so the clip went to your TikTok drafts on ${esc(when(p.at))}. Open the TikTok app, tap the notification (or Inbox), and post it from there.</p></div>`;
   } else if (p.status === "posted") {
     box = `<div class="sch-box ok"><b>Posted</b><h3>Live on ${esc(pl)} since ${esc(when(p.at))}</h3><p>${p.views != null ? `${Number(p.views).toLocaleString()} views so far.` : "Views show up here after a few hours."}</p>
       <div class="sch-dacts">${p.url ? `<a class="btn primary" href="${esc(p.url)}" target="_blank" rel="noopener">${ic("upright")}Open on ${esc(pl)}</a>` : ""}</div></div>`;
@@ -6038,6 +6041,7 @@ async function drawSettings() {
           ["Create an app of type <b>Business</b> (use case: <b>Manage everything on your Page</b>).",
            "Add <b>Facebook Login for Business</b>. While the app is in Development, the address below (localhost) is allowed without adding it.",
            "Under <b>App settings → Basic</b>, copy the <b>App ID</b> and <b>App secret</b> and paste them here.",
+           "Under <b>Facebook Login for Business → Configurations</b>, make a configuration with the permissions <b>pages_show_list</b>, <b>pages_read_engagement</b> and <b>pages_manage_posts</b>, and paste its <b>Configuration ID</b> here.",
            "Keep the app in <b>Development</b> mode: as the app's admin you can post to your own Pages without Meta's review."],
           "When you connect, tick the Page (or Pages) to post to. You must be an admin of the Page."]};
       const card = (pf, name, logo, bg, desc) => {
@@ -6057,7 +6061,7 @@ async function drawSettings() {
             <div class="fields"><label class="f">${esc(st.id_label)}<input id="app_id" placeholder="${st.ready ? "Saved: " + esc(st.id_hint) + ". Paste a new one to replace it" : ""}" autocomplete="off" spellcheck="false"></label>
               <label class="f">${esc(st.secret_label)}<input id="app_secret" type="password" placeholder="${st.ready ? "Saved. Paste a new one to replace it" : ""}" autocomplete="off"></label>
               <label class="sw span"><input type="checkbox" id="app_open" ${st.open ? "checked" : ""}><span>Open to all users<small>Leave off until ${esc(name)} has approved the app: until then only you see Connect, and only accounts added as testers can sign in.</small></span></label>
-              ${st.config_label ? `<label class="f span">${esc(st.config_label)}<input id="app_config" placeholder="${st.facebook ? "Saved: " + esc(st.config_hint) + ". Paste a new one to replace it" : "Leave empty to use Instagram's own login"}" autocomplete="off" spellcheck="false" inputmode="numeric"></label>` : ""}</div>
+              ${st.config_label ? `<label class="f span">${esc(st.config_label)}<input id="app_config" placeholder="${st.facebook ? "Saved: " + esc(st.config_hint) + ". Paste a new one to replace it" : (pf === "facebook" ? "Only digits. Needed for Facebook Login for Business apps" : "Leave empty to use Instagram's own login")}" autocomplete="off" spellcheck="false" inputmode="numeric"></label>` : ""}</div>
             <p class="sub">${g[3]}</p>
             <div class="row"><button class="btn primary" data-act="appsave" data-p="${pf}">Save</button><button class="btn ghost" data-act="appsetup" data-p="">Close</button></div></div>` : "";
         return `<div class="appcard"><div class="apphead"><span class="applogo">${logo}</span>

@@ -131,8 +131,17 @@ class _Quiet:
     def error(self, m): pass
 
 
+def js_runtimes() -> list:
+    """The JavaScript programs on this computer yt-dlp can use for YouTube's checks. Without one, YouTube hides most
+    of a video's files from it ("No video formats found"). yt-dlp only looks for deno unless told."""
+    import shutil
+    return [r for r in ("deno", "node", "bun") if shutil.which(r)]
+
+
 def _ydl(opts):
     import yt_dlp
+    if js_runtimes():
+        opts = {"js_runtimes": {r: {} for r in js_runtimes()}, **opts}
     # a channel or playlist link is answered as "a list" straight away, never walked video by video
     return yt_dlp.YoutubeDL({"noplaylist": True, "quiet": True, "no_warnings": True, "logger": _Quiet(),
                              "extract_flat": "in_playlist", "playlistend": 1, "socket_timeout": 20,
